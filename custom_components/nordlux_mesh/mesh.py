@@ -33,6 +33,9 @@ NX_TEMP_ON = 10000
 NX_TEMP_OFF = 15000
 # Opcode vendeur 0xE1, société 0x1111 (modèle 0x3333), données 0A 00 = réinitialisation
 NX_RESET_ACCESS = bytes([0xE1, 0x11, 0x11, 0x0A, 0x00])
+# Colour, captured from the Nordlux app on 02/12/2026 (DON Downlight Colour): vendor opcode 0xD2, company
+# 0x1111, then R G B, 00 00, 02 01, and a last byte that is 0x64 (100) in every capture, assumed brightness %.
+NX_COLOUR_OP = bytes([0xD2, 0x11, 0x11])
 
 
 # ------------------------------------------------------------------ crypto
@@ -309,6 +312,10 @@ class ProxyLink:
         pct = max(0, min(100, int(pct)))
         temp = 800 + max(0, min(100, int(cct_pct)))
         return nx_ctl_access(pct, temp, transition_byte(transition_ms), self.next_tid())
+
+    def nx_rgb_access(self, r: int, g: int, b: int, pct: int = 100) -> bytes:
+        pct = max(1, min(100, int(pct)))
+        return NX_COLOUR_OP + bytes([r & 0xFF, g & 0xFF, b & 0xFF, 0x00, 0x00, 0x02, 0x01, pct])
 
     async def nx_on(self, dst: int) -> bytes | None:
         return await self.send(dst, self.nx_on_access(), OP_CTL_STATUS)
