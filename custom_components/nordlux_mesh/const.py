@@ -16,9 +16,13 @@ CONF_HOUSE = "house"
 # doit avoir sa propre adresse, car l'anti-rejeu des nœuds suit le SEQ par adresse source.
 DEFAULT_SRC = 0x7F10
 # Déconnexion du proxy après N s d'inactivité (les proxys ESPHome ont peu de connexions).
-IDLE_DISCONNECT_S = 30
+# 0 = keep the link open permanently, like the Nordlux app: commands go out instantly instead of
+# reconnecting first (fine with a local Bluetooth adapter; set 30 again for a busy ESPHome proxy).
+IDLE_DISCONNECT_S = 0
+# With a permanent link: how often to check that it is still open (and reopen it in the background).
+KEEPALIVE_S = 20
 # Light commands issued within this window are sent together (all lights of a group at once).
-BATCH_WINDOW_S = 0.05
+BATCH_WINDOW_S = 0.02
 # Le SEQ est réservé par blocs : on enregistre la borne haute avant de l'atteindre, et on
 # repart de cette borne au démarrage, pour ne jamais réutiliser un SEQ après un redémarrage.
 SEQ_BLOCK = 64

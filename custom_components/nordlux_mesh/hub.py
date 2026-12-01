@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -18,7 +19,7 @@ from homeassistant.helpers.storage import Store
 
 from .const import (
     CONF_APPKEY, CONF_DEVICES, CONF_IV_INDEX, CONF_META, CONF_NETKEY, CONF_PROXIES, CONF_SRC, DOMAIN,
-    BATCH_WINDOW_S, IDLE_DISCONNECT_S, SEQ_BLOCK, STORAGE_VERSION,
+    BATCH_WINDOW_S, IDLE_DISCONNECT_S, KEEPALIVE_S, SEQ_BLOCK, STORAGE_VERSION,
 )
 from .mesh import OP_CTL_STATUS, PROXY_SERVICE, MeshNetwork, ProxyLink
 from .nxadd import NX_COMPANY, parse_nx_mfr
@@ -116,6 +117,7 @@ class NordluxMeshHub:
         # Light commands issued within BATCH_WINDOW_S are sent together (see async_command).
         self._pending: list[tuple[list, set[int], asyncio.Future]] = []
         self._flush_task: asyncio.Task | None = None
+        self._closed = False
 
     async def async_setup(self) -> None:
         data = await self._store.async_load() or {}
@@ -206,7 +208,7 @@ class NordluxMeshHub:
                         if attempt == 2:
                             raise HomeAssistantError(f"Échec de la commande Nordlux : {err}") from err
             finally:
-                self._idle_unsub = async_call_later(self.hass, IDLE_DISCONNECT_S, self._on_idle)
+                self._idle_unsub = async_call_later(self.hass, IDLE_DISCONNECT_S or KEEPALIVE_S, self._on_idle)
 
     async def async_command(self, steps: list[tuple[int, Callable[[ProxyLink], bytes]]],
                             reply_from: set[int]) -> None:
@@ -222,16 +224,27 @@ class NordluxMeshHub:
         await fut
 
     async def _flush(self) -> None:
+        queued = time.monotonic()
         await asyncio.sleep(BATCH_WINDOW_S)
         batch, self._pending, self._flush_task = self._pending, [], None
         steps = [step for b in batch for step in b[0]]
         reply_from: set[int] = set().union(*(b[1] for b in batch))
         _LOGGER.debug("Sending %d command(s) to %s in one batch", len(steps),
                       ", ".join(f"0x{d:04X}" for d, _ in steps))
+
+        async def _send(link: ProxyLink):
+            was_connected = link.connected
+            started = time.monotonic()
+            got = await link.send_many([(dst, build(link)) for dst, build in steps], OP_CTL_STATUS, reply_from,
+                                       on_written=lambda: _LOGGER.debug(
+                                           "Batch written %.0f ms after the command (%s, lock wait %.0f ms)",
+                                           (time.monotonic() - queued) * 1000,
+                                           "link already open" if was_connected else "had to connect",
+                                           (started - queued - BATCH_WINDOW_S) * 1000))
+            return got
+
         try:
-            await self.run(lambda link: link.send_many([(dst, build(link)) for dst, build in steps],
-                                                       OP_CTL_STATUS, reply_from),
-                           needed=4 + len(steps))
+            await self.run(_send, needed=4 + len(steps))
         except Exception as err:  # noqa: BLE001
             for *_, f in batch:
                 if not f.done():
@@ -241,6 +254,23 @@ class NordluxMeshHub:
             if not f.done():
                 f.set_result(None)
 
+    async def _keepalive(self) -> None:
+        """Keep the proxy link open (like the Nordlux app) so commands go out without reconnecting:
+        reconnects in the background if the bulb dropped the connection, then checks again later."""
+        async with self._lock:
+            if self._closed:
+                return
+            if self.link and not self.link.connected:
+                try:
+                    await self._reserve_seq(4)
+                    await self.link.open()
+                    _LOGGER.debug("Proxy link reopened by keep-alive")
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("Keep-alive reconnect failed: %s", err)
+                    await self.link.close(clear_cache=True)
+            self._cancel_idle()
+            self._idle_unsub = async_call_later(self.hass, KEEPALIVE_S, self._on_idle)
+
     @callback
     def _cancel_idle(self) -> None:
         if self._idle_unsub:
@@ -249,6 +279,9 @@ class NordluxMeshHub:
 
     async def _on_idle(self, _now) -> None:
         self._idle_unsub = None
+        if not IDLE_DISCONNECT_S:
+            await self._keepalive()
+            return
         async with self._lock:
             if self.link:
                 # Cache vidé à chaque déconnexion (Home Assistant et cache flash de l'ESP32) : la prochaine
@@ -256,6 +289,7 @@ class NordluxMeshHub:
                 await self.link.close(clear_cache=True)
 
     async def async_close(self) -> None:
+        self._closed = True
         self._cancel_idle()
         if self.link:
             await self.link.close(clear_cache=True)

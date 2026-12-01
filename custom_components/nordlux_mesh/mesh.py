@@ -184,6 +184,7 @@ class ProxyLink:
         self._queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._extra_filter = extra_filter or []
         self._tid = int(time.time()) & 0xFF
+        self._beacon_seen = False  # first connection: wait longer for the network beacon (IV index)
 
     @property
     def connected(self) -> bool:
@@ -201,12 +202,14 @@ class ProxyLink:
         try:
             await client.start_notify(PROXY_OUT, lambda _h, d: self._queue.put_nowait(bytes(d)))
             self._client = client
-            await self._drain(1.0)  # balise réseau éventuelle -> IV index
+            # balise réseau éventuelle -> IV index (only worth waiting for on the first connection)
+            await self._drain(0.2 if self._beacon_seen else 1.0)
+            self._beacon_seen = True
             # Filtre : liste d'autorisation contenant notre adresse (+ adresses demandées)
             await self._write(self.net.proxy_cfg_pdu(b"\x00\x00"))
             addrs = [self.net.src] + self._extra_filter
             await self._write(self.net.proxy_cfg_pdu(b"\x01" + b"".join(a.to_bytes(2, "big") for a in addrs)))
-            await self._drain(0.5)
+            await self._drain(0.1)
         except Exception:
             # Échec dès l'ouverture : souvent un cache GATT périmé (l'ampoule peut réorganiser ses
             # handles, par ex. Mesh Proxy passé de 0x42 à 0xF1) -> on oublie le cache.
@@ -256,7 +259,7 @@ class ProxyLink:
             self._handle(raw)
 
     async def send_many(self, items: list[tuple[int, bytes]], expect: bytes, reply_from: set[int],
-                        timeout: float = 3.0) -> dict[int, bytes]:
+                        timeout: float = 3.0, on_written: Callable[[], None] | None = None) -> dict[int, bytes]:
         """Write several access messages back to back, then wait for `expect` replies from `reply_from`.
 
         Waiting for the replies matters: the bulbs ignore commands when the link is not kept busy
@@ -266,6 +269,8 @@ class ProxyLink:
         for dst, access in items:
             _LOGGER.debug("TX dst 0x%04X access %s", dst, access.hex())
             await self._write(self.net.access_pdu(dst, access))
+        if on_written:
+            on_written()
         got: dict[int, bytes] = {}
         end = time.monotonic() + timeout
         while reply_from - got.keys() and (left := end - time.monotonic()) > 0:
