@@ -1,0 +1,16 @@
+sniff:
+  fields:
+    duration:
+      default: 30
+      selector:
+        number:
+          min: 1
+          max: 120
+          unit_of_measurement: s
+probe_hsl:
+  fields:
+    address:
+      required: true
+      example: "0x0002"
+      selector:
+        text:

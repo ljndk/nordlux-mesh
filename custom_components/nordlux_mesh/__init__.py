@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import logging
 import time
+
+import voluptuous as vol
 from datetime import timedelta
 
 from homeassistant.components import bluetooth, persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
@@ -140,7 +143,39 @@ async def async_setup_entry(hass: HomeAssistant, entry: NordluxConfigEntry) -> b
             registry.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
+    _async_register_services(hass)
     return True
+
+
+def _hub_for(hass: HomeAssistant) -> NordluxMeshHub:
+    for e in hass.config_entries.async_loaded_entries(DOMAIN):
+        return e.runtime_data
+    raise HomeAssistantError("Nordlux Smart is not set up")
+
+
+def _async_register_services(hass: HomeAssistant) -> None:
+    """Diagnostic actions used to reverse engineer the colour command (Developer tools -> Actions)."""
+    if hass.services.has_service(DOMAIN, "sniff"):
+        return
+
+    async def _sniff(call: ServiceCall) -> ServiceResponse:
+        duration = float(call.data.get("duration", 30))
+        hub = _hub_for(hass)
+        msgs = await hub.run(lambda link: link.sniff(duration), needed=4)
+        _LOGGER.warning("Nordlux sniff (%d messages): %s", len(msgs), msgs)
+        return {"count": len(msgs), "messages": msgs}
+
+    async def _probe_hsl(call: ServiceCall) -> ServiceResponse:
+        unicast = int(str(call.data["address"]), 0)
+        hub = _hub_for(hass)
+        r = await hub.run(lambda link: link.hsl_get(unicast), needed=4)
+        return {"address": f"0x{unicast:04X}", "hsl_status": r.hex() if r is not None else None}
+
+    hass.services.async_register(DOMAIN, "sniff", _sniff, schema=vol.Schema(
+        {vol.Optional("duration", default=30): vol.All(vol.Coerce(float), vol.Range(min=1, max=120))}),
+        supports_response=SupportsResponse.ONLY)
+    hass.services.async_register(DOMAIN, "probe_hsl", _probe_hsl, schema=vol.Schema(
+        {vol.Required("address"): str}), supports_response=SupportsResponse.ONLY)
 
 
 async def async_remove_config_entry_device(hass: HomeAssistant, entry: NordluxConfigEntry,

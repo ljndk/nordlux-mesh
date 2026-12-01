@@ -26,6 +26,8 @@ PROXY_OUT = "00002ade-0000-1000-8000-00805f9b34fb"
 OP_CTL_GET = b"\x82\x5d"
 OP_CTL_SET = b"\x82\x5e"
 OP_CTL_STATUS = b"\x82\x60"
+OP_HSL_GET = b"\x82\x6d"
+OP_HSL_STATUS = b"\x82\x78"
 
 NX_TEMP_ON = 10000
 NX_TEMP_OFF = 15000
@@ -268,17 +270,58 @@ class ProxyLink:
         return None
 
     # Commandes Nordlux -------------------------------------------------
-    async def nx_on(self, dst: int) -> bytes | None:
-        return await self.send(dst, nx_ctl_access(0, NX_TEMP_ON, 0x00, self.next_tid()), OP_CTL_STATUS)
+    # By default commands are fire-and-forget: the status reply was never used, and waiting up to
+    # 3 s for it per bulb made a group of lights react one after another. The real state is still
+    # read back by the periodic poll. Pass wait=True to get the CTL Status payload.
+    async def nx_on(self, dst: int, wait: bool = False) -> bytes | None:
+        return await self.send(dst, nx_ctl_access(0, NX_TEMP_ON, 0x00, self.next_tid()),
+                               OP_CTL_STATUS if wait else None)
 
-    async def nx_off(self, dst: int) -> bytes | None:
-        return await self.send(dst, nx_ctl_access(0, NX_TEMP_OFF, 0x00, self.next_tid()), OP_CTL_STATUS)
+    async def nx_off(self, dst: int, wait: bool = False) -> bytes | None:
+        return await self.send(dst, nx_ctl_access(0, NX_TEMP_OFF, 0x00, self.next_tid()),
+                               OP_CTL_STATUS if wait else None)
 
-    async def nx_brightness(self, dst: int, pct: int, cct_pct: int = 100, transition_ms: int = 400) -> bytes | None:
+    async def nx_brightness(self, dst: int, pct: int, cct_pct: int = 100, transition_ms: int = 400,
+                            wait: bool = False) -> bytes | None:
         pct = max(0, min(100, int(pct)))
         temp = 800 + max(0, min(100, int(cct_pct)))
         return await self.send(dst, nx_ctl_access(pct, temp, transition_byte(transition_ms), self.next_tid()),
-                               OP_CTL_STATUS)
+                               OP_CTL_STATUS if wait else None)
+
+    # Diagnostics (reverse engineering of the colour command) ------------
+    async def hsl_get(self, dst: int) -> bytes | None:
+        """Standard Light HSL Get: a reply means the bulb has a standard HSL server."""
+        return await self.send(dst, OP_HSL_GET, OP_HSL_STATUS)
+
+    async def sniff(self, duration: float) -> list[dict]:
+        """Listen to all mesh traffic relayed by the proxy for `duration` seconds.
+
+        The proxy filter is switched to an empty reject list, so every network PDU the proxy hears is
+        forwarded to us. Messages encrypted with our keys are decoded (src, dst, opcode, parameters).
+        The link is closed afterwards so the next command restores the normal accept list."""
+        await self.open()
+        await self._write(self.net.proxy_cfg_pdu(b"\x00\x01"))  # Set Filter Type: reject list (empty)
+        seen: list[dict] = []
+        end = time.monotonic() + duration
+        while (left := end - time.monotonic()) > 0:
+            try:
+                raw = await asyncio.wait_for(self._queue.get(), left)
+            except asyncio.TimeoutError:
+                break
+            r = self._handle(raw)
+            if not r or r[0] not in ("access", "segmented", "other-key"):
+                continue
+            kind, src, dst, data = r
+            entry = {"t": round(duration - left, 2), "kind": kind, "src": f"0x{src:04X}", "dst": f"0x{dst:04X}"}
+            if kind == "access":
+                op_len = 1 if data[0] < 0x80 else (2 if data[0] < 0xC0 else 3)
+                entry["opcode"] = data[:op_len].hex()
+                entry["params"] = data[op_len:].hex()
+            else:
+                entry["raw"] = data.hex()
+            seen.append(entry)
+        await self.close(clear_cache=True)
+        return seen
 
     async def nx_reset(self, dst: int, repeat: int = 2) -> None:
         """Réinitialisation à distance (suppression dans l'app, firmware ≥ 18) : message vendeur sans réponse.

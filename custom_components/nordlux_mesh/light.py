@@ -27,6 +27,7 @@ from . import NordluxConfigEntry
 from .const import CONF_DEVICES
 from .entity import light_device_info
 from .hub import NordluxMeshHub, entry_value, parse_devices
+from .nxadd import HOUSE_GROUP
 
 DEFAULT_TRANSITION_MS = 400  # valeur utilisée par l'app
 
@@ -34,8 +35,25 @@ DEFAULT_TRANSITION_MS = 400  # valeur utilisée par l'app
 async def async_setup_entry(hass: HomeAssistant, entry: NordluxConfigEntry,
                             async_add_entities: AddConfigEntryEntitiesCallback) -> None:
     hub = entry.runtime_data
-    async_add_entities(NordluxLight(hub, entry, name, unicast)
-                       for name, unicast in parse_devices(entry_value(entry, CONF_DEVICES, "")))
+    devices = parse_devices(entry_value(entry, CONF_DEVICES, ""))
+    entities: list[LightEntity] = [NordluxLight(hub, entry, name, unicast) for name, unicast in devices]
+    if devices:
+        entities.append(NordluxHouseLight(hub, entry, [u for _, u in devices]))
+    async_add_entities(entities)
+
+
+async def _send_on(hub: NordluxMeshHub, dst: int, brightness: int | None, transition_ms: int,
+                   was_on: bool) -> None:
+    """Turn on (and set brightness) in a single exclusive run, without waiting for replies."""
+    async def _action(link) -> None:
+        if brightness is None:
+            await link.nx_on(dst)
+            return
+        if not was_on:
+            await link.nx_on(dst)
+        pct = max(1, round(brightness * 100 / 255))
+        await link.nx_brightness(dst, pct, transition_ms=transition_ms)
+    await hub.run(_action)
 
 
 class NordluxLight(CoordinatorEntity, RestoreEntity, LightEntity):
@@ -88,13 +106,8 @@ class NordluxLight(CoordinatorEntity, RestoreEntity, LightEntity):
         dst = self._unicast
         brightness = kwargs.get(ATTR_BRIGHTNESS)
         transition_ms = int(kwargs[ATTR_TRANSITION] * 1000) if ATTR_TRANSITION in kwargs else DEFAULT_TRANSITION_MS
-        if brightness is None:
-            await self._hub.run(lambda link: link.nx_on(dst))
-        else:
-            pct = max(1, round(brightness * 100 / 255))
-            if not self._attr_is_on:
-                await self._hub.run(lambda link: link.nx_on(dst))
-            await self._hub.run(lambda link: link.nx_brightness(dst, pct, transition_ms=transition_ms))
+        await _send_on(self._hub, dst, brightness, transition_ms, was_on=bool(self._attr_is_on))
+        if brightness is not None:
             self._attr_brightness = brightness
         self._attr_is_on = True
         self.async_write_ha_state()
@@ -105,3 +118,60 @@ class NordluxLight(CoordinatorEntity, RestoreEntity, LightEntity):
         await self._hub.run(lambda link: link.nx_off(dst))
         self._attr_is_on = False
         self.async_write_ha_state()
+
+
+class NordluxHouseLight(CoordinatorEntity, LightEntity):
+    """All lights of the house, switched with ONE message to the house group address (0xC000).
+
+    The Nordlux app configures every bulb with the house group, so the bulbs react at the same time
+    instead of one after another. The state is derived from the polled state of the individual bulbs."""
+
+    _attr_has_entity_name = False
+    _attr_color_mode = ColorMode.BRIGHTNESS
+    _attr_supported_color_modes = {ColorMode.BRIGHTNESS}
+    _attr_supported_features = LightEntityFeature.TRANSITION
+    _attr_icon = "mdi:lightbulb-group"
+
+    def __init__(self, hub: NordluxMeshHub, entry: NordluxConfigEntry, unicasts: list[int]) -> None:
+        super().__init__(hub.coordinator)
+        self._hub = hub
+        self._unicasts = unicasts
+        self._attr_unique_id = f"{entry.entry_id}_group_{HOUSE_GROUP:04x}"
+        self._attr_name = "Nordlux alle lamper"
+        self._attr_is_on = None
+        self._attr_brightness = 255
+        self._last_command = 0.0
+        self._attr_extra_state_attributes = {"mesh_address": f"0x{HOUSE_GROUP:04X}"}
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        data = self.coordinator.data or {}
+        if self.coordinator.last_update_success and data.get("read_at", 0) >= self._last_command:
+            values = [v for u, v in (data.get("lightness") or {}).items() if u in self._unicasts and v is not None]
+            if values:
+                on = [v for v in values if v > 0]
+                self._attr_is_on = bool(on)
+                if on:
+                    self._attr_brightness = max(1, min(255, round(min(max(on), 100) * 255 / 100)))
+        self.async_write_ha_state()
+
+    async def _after_command(self) -> None:
+        self.async_write_ha_state()
+        # The individual bulbs only learn the new state from a read-back.
+        await self.coordinator.async_request_refresh()
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        self._last_command = time.monotonic()
+        brightness = kwargs.get(ATTR_BRIGHTNESS)
+        transition_ms = int(kwargs[ATTR_TRANSITION] * 1000) if ATTR_TRANSITION in kwargs else DEFAULT_TRANSITION_MS
+        await _send_on(self._hub, HOUSE_GROUP, brightness, transition_ms, was_on=bool(self._attr_is_on))
+        self._attr_is_on = True
+        if brightness is not None:
+            self._attr_brightness = brightness
+        await self._after_command()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        self._last_command = time.monotonic()
+        await self._hub.run(lambda link: link.nx_off(HOUSE_GROUP))
+        self._attr_is_on = False
+        await self._after_command()

@@ -171,5 +171,27 @@
         "name": "Firmware"
       }
     }
+  },
+  "services": {
+    "sniff": {
+      "name": "Sniff mesh traffic",
+      "description": "Logs every mesh message the proxy hears for a while. Change a colour in the Nordlux app meanwhile to capture the colour command.",
+      "fields": {
+        "duration": {
+          "name": "Duration",
+          "description": "How long to listen, in seconds."
+        }
+      }
+    },
+    "probe_hsl": {
+      "name": "Probe HSL support",
+      "description": "Sends a standard Light HSL Get to one bulb and returns the reply, if any.",
+      "fields": {
+        "address": {
+          "name": "Mesh address",
+          "description": "Unicast address of the bulb, e.g. 0x0002 (see the light's mesh_address attribute)."
+        }
+      }
+    }
   }
-}
+}
