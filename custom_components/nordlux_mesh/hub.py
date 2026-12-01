@@ -21,8 +21,8 @@ from .const import (
     CONF_APPKEY, CONF_DEVICES, CONF_IV_INDEX, CONF_META, CONF_NETKEY, CONF_PROXIES, CONF_SRC, DOMAIN,
     BATCH_WINDOW_S, IDLE_DISCONNECT_S, KEEPALIVE_S, SEQ_BLOCK, STORAGE_VERSION,
 )
-from .mesh import OP_CTL_STATUS, PROXY_SERVICE, MeshNetwork, ProxyLink
-from .nxadd import NX_COMPANY, parse_nx_mfr
+from .mesh import OP_CTL_SET, OP_CTL_STATUS, PROXY_SERVICE, MeshNetwork, ProxyLink
+from .nxadd import HOUSE_GROUP, NX_COMPANY, parse_nx_mfr
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -99,6 +99,28 @@ async def async_remove_light(hass: HomeAssistant, entry: ConfigEntry, unicast: i
     }, reset_error
 
 
+def _without_tid(access: bytes) -> bytes:
+    """Payload without its transaction id, so identical commands compare equal."""
+    if access[:2] == OP_CTL_SET and len(access) > 8:
+        return access[:8] + access[9:]
+    return access
+
+
+def coalesce_to_group(items: list[tuple[int, bytes]], house: set[int]) -> list[tuple[int, bytes]]:
+    """If every bulb of the house gets exactly the same command(s), send them once to the house group
+    instead: one mesh message makes all bulbs react at the same instant, like the Nordlux app."""
+    per_dst: dict[int, list[bytes]] = {}
+    for dst, access in items:
+        per_dst.setdefault(dst, []).append(access)
+    if len(house) < 2 or set(per_dst) != house:
+        return items
+    first = next(iter(per_dst.values()))
+    pattern = [_without_tid(a) for a in first]
+    if any([_without_tid(a) for a in accesses] != pattern for accesses in per_dst.values()):
+        return items
+    return [(HOUSE_GROUP, a) for a in first]
+
+
 class NordluxMeshHub:
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.hass = hass
@@ -118,6 +140,10 @@ class NordluxMeshHub:
         self._pending: list[tuple[list, set[int], asyncio.Future]] = []
         self._flush_task: asyncio.Task | None = None
         self._closed = False
+        try:
+            self.house_unicasts: set[int] = {u for _, u in parse_devices(entry_value(entry, CONF_DEVICES, ""))}
+        except ValueError:
+            self.house_unicasts = set()
 
     async def async_setup(self) -> None:
         data = await self._store.async_load() or {}
@@ -235,7 +261,10 @@ class NordluxMeshHub:
         async def _send(link: ProxyLink):
             was_connected = link.connected
             started = time.monotonic()
-            got = await link.send_many([(dst, build(link)) for dst, build in steps], OP_CTL_STATUS, reply_from,
+            items = coalesce_to_group([(dst, build(link)) for dst, build in steps], self.house_unicasts)
+            if len(items) < len(steps):
+                _LOGGER.debug("Same command for every bulb: sent once to the house group 0x%04X", HOUSE_GROUP)
+            got = await link.send_many(items, OP_CTL_STATUS, reply_from,
                                        on_written=lambda: _LOGGER.debug(
                                            "Batch written %.0f ms after the command (%s, lock wait %.0f ms)",
                                            (time.monotonic() - queued) * 1000,
