@@ -259,7 +259,7 @@ class ProxyLink:
             self._handle(raw)
 
     async def send_many(self, items: list[tuple[int, bytes]], expect: bytes, reply_from: set[int],
-                        timeout: float = 3.0, on_written: Callable[[], None] | None = None) -> dict[int, bytes]:
+                        timeout: float = 1.5, on_written: Callable[[], None] | None = None) -> dict[int, bytes]:
         """Write several access messages back to back, then wait for `expect` replies from `reply_from`.
 
         Waiting for the replies matters: the bulbs ignore commands when the link is not kept busy

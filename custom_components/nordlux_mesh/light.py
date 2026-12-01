@@ -106,7 +106,6 @@ class _NordluxCommands(LightEntity):
             steps.append((dst, lambda link: link.nx_rgb_access(*rgb, pct)))
             # The colour message has no reply: a CTL Get keeps the link waiting for the bulbs' status.
             steps.append((dst, lambda link: OP_CTL_GET))
-            self._attr_rgb_color = rgb
         else:
             force_white = ATTR_WHITE in kwargs or self._attr_color_mode == ColorMode.RGB and brightness is not None
             if brightness is None or not self._attr_is_on:
@@ -114,22 +113,44 @@ class _NordluxCommands(LightEntity):
             if brightness is not None or force_white:
                 pct = _pct(brightness if brightness is not None else (self._attr_brightness or 255))
                 steps.append((dst, lambda link: link.nx_brightness_access(pct, transition_ms=transition_ms)))
-        await self._hub.async_command(steps, self._reply_from)
+        # Show the new state right away (optimistic); the bulbs' replies are awaited afterwards.
+        previous = self._snapshot()
+        if mode == ColorMode.RGB:
+            self._attr_rgb_color = rgb
         if self._colour:
             self._attr_color_mode = mode
         if brightness is not None:
             self._attr_brightness = brightness
         self._attr_is_on = True
-        await self._after_command()
+        self.async_write_ha_state()
+        await self._run_or_revert(steps, previous)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._last_command = time.monotonic()
-        await self._hub.async_command([(self._dst, lambda link: link.nx_off_access())], self._reply_from)
+        previous = self._snapshot()
         self._attr_is_on = False
+        self.async_write_ha_state()
+        await self._run_or_revert([(self._dst, lambda link: link.nx_off_access())], previous)
+
+    def _snapshot(self) -> dict[str, Any]:
+        return {"is_on": self._attr_is_on, "brightness": self._attr_brightness,
+                "color_mode": self._attr_color_mode, "rgb": getattr(self, "_attr_rgb_color", None)}
+
+    async def _run_or_revert(self, steps: list, previous: dict[str, Any]) -> None:
+        try:
+            await self._hub.async_command(steps, self._reply_from)
+        except Exception:
+            self._attr_is_on = previous["is_on"]
+            self._attr_brightness = previous["brightness"]
+            self._attr_color_mode = previous["color_mode"]
+            if previous["rgb"] is not None:
+                self._attr_rgb_color = previous["rgb"]
+            self.async_write_ha_state()
+            raise
         await self._after_command()
 
     async def _after_command(self) -> None:
-        self.async_write_ha_state()
+        """Hook after a successful command (the house light requests a read-back)."""
 
 
 class NordluxLight(CoordinatorEntity, RestoreEntity, _NordluxCommands):
@@ -221,6 +242,5 @@ class NordluxHouseLight(CoordinatorEntity, RestoreEntity, _NordluxCommands):
         self.async_write_ha_state()
 
     async def _after_command(self) -> None:
-        self.async_write_ha_state()
         # The individual bulbs only learn the new state from a read-back.
         await self.coordinator.async_request_refresh()
