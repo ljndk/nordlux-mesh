@@ -252,9 +252,38 @@ class ProxyLink:
                 return
             self._handle(raw)
 
+    async def send_many(self, items: list[tuple[int, bytes]], expect: bytes, reply_from: set[int],
+                        timeout: float = 3.0) -> dict[int, bytes]:
+        """Write several access messages back to back, then wait for `expect` replies from `reply_from`.
+
+        Waiting for the replies matters: the bulbs ignore commands when the link is not kept busy
+        waiting for their status (observed 02/12/2026), but writing everything first lets all bulbs
+        react at the same time instead of one after another."""
+        await self.open()
+        for dst, access in items:
+            _LOGGER.debug("TX dst 0x%04X access %s", dst, access.hex())
+            await self._write(self.net.access_pdu(dst, access))
+        got: dict[int, bytes] = {}
+        end = time.monotonic() + timeout
+        while reply_from - got.keys() and (left := end - time.monotonic()) > 0:
+            try:
+                raw = await asyncio.wait_for(self._queue.get(), left)
+            except asyncio.TimeoutError:
+                break
+            r = self._handle(raw)
+            if r and r[0] == "access":
+                _LOGGER.debug("RX src 0x%04X dst 0x%04X %s", r[1], r[2], r[3].hex())
+                if r[1] in reply_from and r[3][: len(expect)] == expect:
+                    got[r[1]] = r[3][len(expect):]
+        missing = reply_from - got.keys()
+        if missing:
+            _LOGGER.debug("No status from %s", ", ".join(f"0x{u:04X}" for u in sorted(missing)))
+        return got
+
     async def send(self, dst: int, access: bytes, expect: bytes | None = None, timeout: float = 3.0) -> bytes | None:
         """Envoie un message d'accès ; si `expect` (opcode de statut) est donné, attend la réponse."""
         await self.open()
+        _LOGGER.debug("TX dst 0x%04X access %s", dst, access.hex())
         await self._write(self.net.access_pdu(dst, access))
         if expect is None:
             return None
@@ -270,23 +299,25 @@ class ProxyLink:
         return None
 
     # Commandes Nordlux -------------------------------------------------
-    # By default commands are fire-and-forget: the status reply was never used, and waiting up to
-    # 3 s for it per bulb made a group of lights react one after another. The real state is still
-    # read back by the periodic poll. Pass wait=True to get the CTL Status payload.
-    async def nx_on(self, dst: int, wait: bool = False) -> bytes | None:
-        return await self.send(dst, nx_ctl_access(0, NX_TEMP_ON, 0x00, self.next_tid()),
-                               OP_CTL_STATUS if wait else None)
+    def nx_on_access(self) -> bytes:
+        return nx_ctl_access(0, NX_TEMP_ON, 0x00, self.next_tid())
 
-    async def nx_off(self, dst: int, wait: bool = False) -> bytes | None:
-        return await self.send(dst, nx_ctl_access(0, NX_TEMP_OFF, 0x00, self.next_tid()),
-                               OP_CTL_STATUS if wait else None)
+    def nx_off_access(self) -> bytes:
+        return nx_ctl_access(0, NX_TEMP_OFF, 0x00, self.next_tid())
 
-    async def nx_brightness(self, dst: int, pct: int, cct_pct: int = 100, transition_ms: int = 400,
-                            wait: bool = False) -> bytes | None:
+    def nx_brightness_access(self, pct: int, cct_pct: int = 100, transition_ms: int = 400) -> bytes:
         pct = max(0, min(100, int(pct)))
         temp = 800 + max(0, min(100, int(cct_pct)))
-        return await self.send(dst, nx_ctl_access(pct, temp, transition_byte(transition_ms), self.next_tid()),
-                               OP_CTL_STATUS if wait else None)
+        return nx_ctl_access(pct, temp, transition_byte(transition_ms), self.next_tid())
+
+    async def nx_on(self, dst: int) -> bytes | None:
+        return await self.send(dst, self.nx_on_access(), OP_CTL_STATUS)
+
+    async def nx_off(self, dst: int) -> bytes | None:
+        return await self.send(dst, self.nx_off_access(), OP_CTL_STATUS)
+
+    async def nx_brightness(self, dst: int, pct: int, cct_pct: int = 100, transition_ms: int = 400) -> bytes | None:
+        return await self.send(dst, self.nx_brightness_access(pct, cct_pct, transition_ms), OP_CTL_STATUS)
 
     # Diagnostics (reverse engineering of the colour command) ------------
     async def hsl_get(self, dst: int) -> bytes | None:

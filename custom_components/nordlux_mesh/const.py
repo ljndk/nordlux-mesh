@@ -17,6 +17,8 @@ CONF_HOUSE = "house"
 DEFAULT_SRC = 0x7F10
 # Déconnexion du proxy après N s d'inactivité (les proxys ESPHome ont peu de connexions).
 IDLE_DISCONNECT_S = 30
+# Light commands issued within this window are sent together (all lights of a group at once).
+BATCH_WINDOW_S = 0.05
 # Le SEQ est réservé par blocs : on enregistre la borne haute avant de l'atteindre, et on
 # repart de cette borne au démarrage, pour ne jamais réutiliser un SEQ après un redémarrage.
 SEQ_BLOCK = 64

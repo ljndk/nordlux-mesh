@@ -43,17 +43,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: NordluxConfigEntry,
 
 
 async def _send_on(hub: NordluxMeshHub, dst: int, brightness: int | None, transition_ms: int,
-                   was_on: bool) -> None:
-    """Turn on (and set brightness) in a single exclusive run, without waiting for replies."""
-    async def _action(link) -> None:
-        if brightness is None:
-            await link.nx_on(dst)
-            return
-        if not was_on:
-            await link.nx_on(dst)
+                   was_on: bool, reply_from: set[int]) -> None:
+    """Turn on (and set brightness); batched with other lights' commands by the hub."""
+    steps = []
+    if brightness is None or not was_on:
+        steps.append((dst, lambda link: link.nx_on_access()))
+    if brightness is not None:
         pct = max(1, round(brightness * 100 / 255))
-        await link.nx_brightness(dst, pct, transition_ms=transition_ms)
-    await hub.run(_action)
+        steps.append((dst, lambda link: link.nx_brightness_access(pct, transition_ms=transition_ms)))
+    await hub.async_command(steps, reply_from)
 
 
 class NordluxLight(CoordinatorEntity, RestoreEntity, LightEntity):
@@ -106,7 +104,7 @@ class NordluxLight(CoordinatorEntity, RestoreEntity, LightEntity):
         dst = self._unicast
         brightness = kwargs.get(ATTR_BRIGHTNESS)
         transition_ms = int(kwargs[ATTR_TRANSITION] * 1000) if ATTR_TRANSITION in kwargs else DEFAULT_TRANSITION_MS
-        await _send_on(self._hub, dst, brightness, transition_ms, was_on=bool(self._attr_is_on))
+        await _send_on(self._hub, dst, brightness, transition_ms, was_on=bool(self._attr_is_on), reply_from={dst})
         if brightness is not None:
             self._attr_brightness = brightness
         self._attr_is_on = True
@@ -115,7 +113,7 @@ class NordluxLight(CoordinatorEntity, RestoreEntity, LightEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._last_command = time.monotonic()
         dst = self._unicast
-        await self._hub.run(lambda link: link.nx_off(dst))
+        await self._hub.async_command([(dst, lambda link: link.nx_off_access())], {dst})
         self._attr_is_on = False
         self.async_write_ha_state()
 
@@ -164,7 +162,8 @@ class NordluxHouseLight(CoordinatorEntity, LightEntity):
         self._last_command = time.monotonic()
         brightness = kwargs.get(ATTR_BRIGHTNESS)
         transition_ms = int(kwargs[ATTR_TRANSITION] * 1000) if ATTR_TRANSITION in kwargs else DEFAULT_TRANSITION_MS
-        await _send_on(self._hub, HOUSE_GROUP, brightness, transition_ms, was_on=bool(self._attr_is_on))
+        await _send_on(self._hub, HOUSE_GROUP, brightness, transition_ms, was_on=bool(self._attr_is_on),
+                       reply_from=set(self._unicasts))
         self._attr_is_on = True
         if brightness is not None:
             self._attr_brightness = brightness
@@ -172,6 +171,6 @@ class NordluxHouseLight(CoordinatorEntity, LightEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._last_command = time.monotonic()
-        await self._hub.run(lambda link: link.nx_off(HOUSE_GROUP))
+        await self._hub.async_command([(HOUSE_GROUP, lambda link: link.nx_off_access())], set(self._unicasts))
         self._attr_is_on = False
         await self._after_command()

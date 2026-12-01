@@ -18,9 +18,9 @@ from homeassistant.helpers.storage import Store
 
 from .const import (
     CONF_APPKEY, CONF_DEVICES, CONF_IV_INDEX, CONF_META, CONF_NETKEY, CONF_PROXIES, CONF_SRC, DOMAIN,
-    IDLE_DISCONNECT_S, SEQ_BLOCK, STORAGE_VERSION,
+    BATCH_WINDOW_S, IDLE_DISCONNECT_S, SEQ_BLOCK, STORAGE_VERSION,
 )
-from .mesh import PROXY_SERVICE, MeshNetwork, ProxyLink
+from .mesh import OP_CTL_STATUS, PROXY_SERVICE, MeshNetwork, ProxyLink
 from .nxadd import NX_COMPANY, parse_nx_mfr
 
 _LOGGER = logging.getLogger(__name__)
@@ -113,6 +113,9 @@ class NordluxMeshHub:
         self.coordinator: Any = None  # DataUpdateCoordinator de l'état réel, créé dans __init__.py
         self.last_seen: dict[int, Any] = {}  # adresse unicast -> datetime de la dernière réponse
         self.ota_running: set[int] = set()  # ampoules en cours de flashage (pas d'alerte « mode mise à jour »)
+        # Light commands issued within BATCH_WINDOW_S are sent together (see async_command).
+        self._pending: list[tuple[list, set[int], asyncio.Future]] = []
+        self._flush_task: asyncio.Task | None = None
 
     async def async_setup(self) -> None:
         data = await self._store.async_load() or {}
@@ -204,6 +207,39 @@ class NordluxMeshHub:
                             raise HomeAssistantError(f"Échec de la commande Nordlux : {err}") from err
             finally:
                 self._idle_unsub = async_call_later(self.hass, IDLE_DISCONNECT_S, self._on_idle)
+
+    async def async_command(self, steps: list[tuple[int, Callable[[ProxyLink], bytes]]],
+                            reply_from: set[int]) -> None:
+        """Queue light commands; commands queued within BATCH_WINDOW_S (e.g. every light of a Home
+        Assistant group) are written back to back in one run, then the replies are awaited together,
+        so the bulbs react at the same time.
+
+        `steps`: (destination, builder of the access payload). `reply_from`: unicasts expected to answer."""
+        fut: asyncio.Future = self.hass.loop.create_future()
+        self._pending.append((steps, reply_from, fut))
+        if self._flush_task is None:
+            self._flush_task = self.hass.async_create_background_task(self._flush(), f"{DOMAIN} flush")
+        await fut
+
+    async def _flush(self) -> None:
+        await asyncio.sleep(BATCH_WINDOW_S)
+        batch, self._pending, self._flush_task = self._pending, [], None
+        steps = [step for b in batch for step in b[0]]
+        reply_from: set[int] = set().union(*(b[1] for b in batch))
+        _LOGGER.debug("Sending %d command(s) to %s in one batch", len(steps),
+                      ", ".join(f"0x{d:04X}" for d, _ in steps))
+        try:
+            await self.run(lambda link: link.send_many([(dst, build(link)) for dst, build in steps],
+                                                       OP_CTL_STATUS, reply_from),
+                           needed=4 + len(steps))
+        except Exception as err:  # noqa: BLE001
+            for *_, f in batch:
+                if not f.done():
+                    f.set_exception(err)
+            return
+        for *_, f in batch:
+            if not f.done():
+                f.set_result(None)
 
     @callback
     def _cancel_idle(self) -> None:
