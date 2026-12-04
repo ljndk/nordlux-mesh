@@ -23,6 +23,10 @@ IDLE_DISCONNECT_S = 0
 KEEPALIVE_S = 20
 # Light commands issued within this window are sent together (all lights of a group at once).
 BATCH_WINDOW_S = 0.02
+# Send identical commands for every bulb once to the house group 0xC000 (like the app). Off since
+# 05/12/2026: the bulbs stopped answering group messages, so each bulb gets its own message, written
+# back to back so they still react at practically the same time.
+USE_HOUSE_GROUP = False
 # Le SEQ est réservé par blocs : on enregistre la borne haute avant de l'atteindre, et on
 # repart de cette borne au démarrage, pour ne jamais réutiliser un SEQ après un redémarrage.
 SEQ_BLOCK = 64

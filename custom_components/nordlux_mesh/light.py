@@ -58,9 +58,11 @@ def _pct(brightness: int) -> int:
 class _NordluxCommands(LightEntity):
     """Shared command logic. White = Light CTL Set (as the app); colour = vendor message 0xD2/0x1111.
 
-    Subclasses set `_dst` (unicast or group address) and `_reply_from` (bulbs expected to answer)."""
+    Subclasses set `_targets` (unicast addresses the commands go to) and `_reply_from` (bulbs expected to
+    answer). Commands always go to each bulb's own address: since 05/12/2026 the bulbs no longer answer
+    messages sent to the house group 0xC000 (unicast keeps working), so the group address is not used."""
 
-    _dst: int
+    _targets: list[int]
     _reply_from: set[int]
     _hub: NordluxMeshHub
     _last_command: float
@@ -85,7 +87,6 @@ class _NordluxCommands(LightEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         self._last_command = time.monotonic()
-        dst = self._dst
         transition_ms = int(kwargs[ATTR_TRANSITION] * 1000) if ATTR_TRANSITION in kwargs else DEFAULT_TRANSITION_MS
         brightness = kwargs.get(ATTR_BRIGHTNESS)
         rgb = kwargs.get(ATTR_RGB_COLOR)
@@ -97,22 +98,23 @@ class _NordluxCommands(LightEntity):
         else:
             mode = self._attr_color_mode
 
-        steps = []
+        builders = []
         if mode == ColorMode.RGB:
             rgb = tuple(rgb or self._attr_rgb_color or (255, 255, 255))
             pct = _pct(brightness if brightness is not None else (self._attr_brightness or 255))
             if not self._attr_is_on:
-                steps.append((dst, lambda link: link.nx_on_access()))
-            steps.append((dst, lambda link: link.nx_rgb_access(*rgb, pct)))
+                builders.append(lambda link: link.nx_on_access())
+            builders.append(lambda link: link.nx_rgb_access(*rgb, pct))
             # The colour message has no reply: a CTL Get keeps the link waiting for the bulbs' status.
-            steps.append((dst, lambda link: OP_CTL_GET))
+            builders.append(lambda link: OP_CTL_GET)
         else:
             force_white = ATTR_WHITE in kwargs or self._attr_color_mode == ColorMode.RGB and brightness is not None
             if brightness is None or not self._attr_is_on:
-                steps.append((dst, lambda link: link.nx_on_access()))
+                builders.append(lambda link: link.nx_on_access())
             if brightness is not None or force_white:
                 pct = _pct(brightness if brightness is not None else (self._attr_brightness or 255))
-                steps.append((dst, lambda link: link.nx_brightness_access(pct, transition_ms=transition_ms)))
+                builders.append(lambda link: link.nx_brightness_access(pct, transition_ms=transition_ms))
+        steps = [(dst, build) for dst in self._targets for build in builders]
         # Show the new state right away (optimistic); the bulbs' replies are awaited afterwards.
         previous = self._snapshot()
         if mode == ColorMode.RGB:
@@ -130,7 +132,7 @@ class _NordluxCommands(LightEntity):
         previous = self._snapshot()
         self._attr_is_on = False
         self.async_write_ha_state()
-        await self._run_or_revert([(self._dst, lambda link: link.nx_off_access())], previous)
+        await self._run_or_revert([(dst, lambda link: link.nx_off_access()) for dst in self._targets], previous)
 
     def _snapshot(self) -> dict[str, Any]:
         return {"is_on": self._attr_is_on, "brightness": self._attr_brightness,
@@ -162,7 +164,7 @@ class NordluxLight(CoordinatorEntity, RestoreEntity, _NordluxCommands):
         super().__init__(hub.coordinator)
         self._hub = hub
         self._unicast = unicast
-        self._dst = unicast
+        self._targets = [unicast]
         self._reply_from = {unicast}
         self._setup_modes(colour)
         self._attr_unique_id = f"{entry.entry_id}_{unicast:04x}"
@@ -202,9 +204,9 @@ class NordluxLight(CoordinatorEntity, RestoreEntity, _NordluxCommands):
 
 
 class NordluxHouseLight(CoordinatorEntity, RestoreEntity, _NordluxCommands):
-    """All lights of the house, switched with ONE message to the house group address (0xC000), exactly
-    like the Nordlux app does, so the bulbs react at the same time. The state is derived from the polled
-    state of the individual bulbs."""
+    """All lights of the house. Each bulb gets its own message, all written back to back in one batch so
+    they react at practically the same time (the house group 0xC000 stopped answering on 05/12/2026).
+    The state is derived from the polled state of the individual bulbs."""
 
     _attr_has_entity_name = False
     _attr_icon = "mdi:lightbulb-group"
@@ -214,7 +216,7 @@ class NordluxHouseLight(CoordinatorEntity, RestoreEntity, _NordluxCommands):
         super().__init__(hub.coordinator)
         self._hub = hub
         self._unicasts = unicasts
-        self._dst = HOUSE_GROUP
+        self._targets = list(unicasts)
         self._reply_from = set(unicasts)
         self._setup_modes(colour)
         self._attr_unique_id = f"{entry.entry_id}_group_{HOUSE_GROUP:04x}"

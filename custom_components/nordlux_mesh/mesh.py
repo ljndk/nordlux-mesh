@@ -36,6 +36,13 @@ NX_RESET_ACCESS = bytes([0xE1, 0x11, 0x11, 0x0A, 0x00])
 # Colour, captured from the Nordlux app on 02/12/2026 (DON Downlight Colour): vendor opcode 0xD2, company
 # 0x1111, then R G B, 00 00, 02 01, and a last byte that is 0x64 (100) in every capture, assumed brightness %.
 NX_COLOUR_OP = bytes([0xD2, 0x11, 0x11])
+# If not a single bulb has answered after this many seconds, the proxy link is considered dead.
+# Bulbs normally answer within about 0.5 s.
+STALE_AFTER_S = 1.2
+
+
+class NoReplyError(Exception):
+    """No bulb answered at all: the proxy link looks open but no longer relays messages."""
 
 
 # ------------------------------------------------------------------ crypto
@@ -259,12 +266,18 @@ class ProxyLink:
             self._handle(raw)
 
     async def send_many(self, items: list[tuple[int, bytes]], expect: bytes, reply_from: set[int],
-                        timeout: float = 1.5, on_written: Callable[[], None] | None = None) -> dict[int, bytes]:
+                        timeout: float = 1.5, on_written: Callable[[], None] | None = None,
+                        need_all: bool = True) -> dict[int, bytes]:
         """Write several access messages back to back, then wait for `expect` replies from `reply_from`.
 
         Waiting for the replies matters: the bulbs ignore commands when the link is not kept busy
         waiting for their status (observed 02/12/2026), but writing everything first lets all bulbs
-        react at the same time instead of one after another."""
+        react at the same time instead of one after another.
+
+        Raises NoReplyError if not a single bulb answers within STALE_AFTER_S: the GATT connection can
+        look open while the proxy no longer relays anything (observed 05/12/2026: commands lost until
+        the link was reopened), so the caller reconnects and sends again.
+        `need_all=False` returns as soon as one bulb has answered (keep-alive probe)."""
         await self.open()
         for dst, access in items:
             _LOGGER.debug("TX dst 0x%04X access %s", dst, access.hex())
@@ -272,8 +285,13 @@ class ProxyLink:
         if on_written:
             on_written()
         got: dict[int, bytes] = {}
-        end = time.monotonic() + timeout
-        while reply_from - got.keys() and (left := end - time.monotonic()) > 0:
+        start = time.monotonic()
+        end = start + timeout
+        while (reply_from - got.keys() if need_all else not got) and (left := end - time.monotonic()) > 0:
+            if not got and reply_from:
+                left = min(left, start + STALE_AFTER_S - time.monotonic())
+                if left <= 0:
+                    break
             try:
                 raw = await asyncio.wait_for(self._queue.get(), left)
             except asyncio.TimeoutError:
@@ -284,7 +302,9 @@ class ProxyLink:
                 if r[1] in reply_from and r[3][: len(expect)] == expect:
                     got[r[1]] = r[3][len(expect):]
         missing = reply_from - got.keys()
-        if missing:
+        if reply_from and not got:
+            raise NoReplyError(f"no bulb answered within {STALE_AFTER_S} s, proxy link probably stale")
+        if missing and need_all:
             _LOGGER.debug("No status from %s", ", ".join(f"0x{u:04X}" for u in sorted(missing)))
         return got
 

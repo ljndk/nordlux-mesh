@@ -19,9 +19,9 @@ from homeassistant.helpers.storage import Store
 
 from .const import (
     CONF_APPKEY, CONF_DEVICES, CONF_IV_INDEX, CONF_META, CONF_NETKEY, CONF_PROXIES, CONF_SRC, DOMAIN,
-    BATCH_WINDOW_S, IDLE_DISCONNECT_S, KEEPALIVE_S, SEQ_BLOCK, STORAGE_VERSION,
+    BATCH_WINDOW_S, IDLE_DISCONNECT_S, KEEPALIVE_S, SEQ_BLOCK, STORAGE_VERSION, USE_HOUSE_GROUP,
 )
-from .mesh import OP_CTL_SET, OP_CTL_STATUS, PROXY_SERVICE, MeshNetwork, ProxyLink
+from .mesh import OP_CTL_GET, OP_CTL_SET, OP_CTL_STATUS, PROXY_SERVICE, STALE_AFTER_S, MeshNetwork, ProxyLink
 from .nxadd import HOUSE_GROUP, NX_COMPANY, parse_nx_mfr
 
 _LOGGER = logging.getLogger(__name__)
@@ -261,9 +261,11 @@ class NordluxMeshHub:
         async def _send(link: ProxyLink):
             was_connected = link.connected
             started = time.monotonic()
-            items = coalesce_to_group([(dst, build(link)) for dst, build in steps], self.house_unicasts)
-            if len(items) < len(steps):
-                _LOGGER.debug("Same command for every bulb: sent once to the house group 0x%04X", HOUSE_GROUP)
+            items = [(dst, build(link)) for dst, build in steps]
+            if USE_HOUSE_GROUP:
+                items = coalesce_to_group(items, self.house_unicasts)
+                if len(items) < len(steps):
+                    _LOGGER.debug("Same command for every bulb: sent once to the house group 0x%04X", HOUSE_GROUP)
             got = await link.send_many(items, OP_CTL_STATUS, reply_from,
                                        on_written=lambda: _LOGGER.debug(
                                            "Batch written %.0f ms after the command (%s, lock wait %.0f ms)",
@@ -289,6 +291,16 @@ class NordluxMeshHub:
         async with self._lock:
             if self._closed:
                 return
+            if self.link and self.link.connected and self.house_unicasts:
+                # An open link is not enough: check that the bulbs answer. One answer proves the link works.
+                try:
+                    probe = [(u, OP_CTL_GET) for u in sorted(self.house_unicasts)]
+                    await self._reserve_seq(2 + len(probe))
+                    await self.link.send_many(probe, OP_CTL_STATUS, set(self.house_unicasts),
+                                              timeout=STALE_AFTER_S, need_all=False)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("Keep-alive probe failed, reopening the proxy link: %s", err)
+                    await self.link.close(clear_cache=True)
             if self.link and not self.link.connected:
                 try:
                     await self._reserve_seq(4)
