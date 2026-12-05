@@ -194,6 +194,7 @@ class ProxyLink:
         self._extra_filter = extra_filter or []
         self._tid = int(time.time()) & 0xFF
         self._beacon_seen = False  # first connection: wait longer for the network beacon (IV index)
+        self.last_rx = 0.0  # time.monotonic() of the last notification from the proxy
 
     @property
     def connected(self) -> bool:
@@ -209,8 +210,9 @@ class ProxyLink:
         self._queue = asyncio.Queue()
         client = await self._connect()
         try:
-            await client.start_notify(PROXY_OUT, lambda _h, d: self._queue.put_nowait(bytes(d)))
+            await client.start_notify(PROXY_OUT, self._on_notify)
             self._client = client
+            self.last_rx = time.monotonic()
             # balise réseau éventuelle -> IV index (only worth waiting for on the first connection)
             await self._drain(0.2 if self._beacon_seen else 1.0)
             self._beacon_seen = True
@@ -257,6 +259,18 @@ class ProxyLink:
                     _LOGGER.info("IV index mis à jour par la balise réseau : %s -> %s", self.net.iv, iv)
                     self.net.iv = iv
         return r
+
+    def _on_notify(self, _handle, data) -> None:
+        self.last_rx = time.monotonic()
+        self._queue.put_nowait(bytes(data))
+
+    async def send_nowait(self, items: list[tuple[int, bytes]]) -> None:
+        """Write access messages back to back without waiting for any reply (light effects). Leftover
+        replies are dropped so they don't pile up; `last_rx` tells whether the proxy still answers."""
+        await self.open()
+        self._discard_pending()
+        for dst, access in items:
+            await self._write(self.net.access_pdu(dst, access))
 
     def _discard_pending(self) -> None:
         """Drop replies left over from earlier messages (late answers, the rest of a keep-alive probe) so

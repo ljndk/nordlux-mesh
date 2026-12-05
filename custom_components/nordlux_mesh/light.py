@@ -15,7 +15,8 @@ import time
 from typing import Any
 
 from homeassistant.components.light import (
-    ATTR_BRIGHTNESS, ATTR_RGB_COLOR, ATTR_TRANSITION, ATTR_WHITE, ColorMode, LightEntity, LightEntityFeature,
+    ATTR_BRIGHTNESS, ATTR_EFFECT, ATTR_RGB_COLOR, ATTR_TRANSITION, ATTR_WHITE, EFFECT_OFF, ColorMode, LightEntity,
+    LightEntityFeature,
 )
 from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant, callback
@@ -25,6 +26,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import NordluxConfigEntry
 from .const import CONF_DEVICES
+from .effects import EFFECTS
 from .entity import light_device_info, light_meta
 from .hub import NordluxMeshHub, entry_value, parse_devices
 from .mesh import OP_CTL_GET
@@ -46,8 +48,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: NordluxConfigEntry,
     entities: list[LightEntity] = [NordluxLight(hub, entry, name, unicast, is_colour_model(entry, unicast))
                                    for name, unicast in devices]
     if devices:
-        entities.append(NordluxHouseLight(hub, entry, [u for _, u in devices],
-                                          any(is_colour_model(entry, u) for _, u in devices)))
+        colour = {u for _, u in devices if is_colour_model(entry, u)}
+        entities.append(NordluxHouseLight(hub, entry, [u for _, u in devices], bool(colour), colour))
     async_add_entities(entities)
 
 
@@ -211,11 +213,15 @@ class NordluxHouseLight(CoordinatorEntity, RestoreEntity, _NordluxCommands):
     _attr_has_entity_name = False
     _attr_icon = "mdi:lightbulb-group"
 
+    _attr_supported_features = LightEntityFeature.TRANSITION | LightEntityFeature.EFFECT
+    _attr_effect_list = EFFECTS
+
     def __init__(self, hub: NordluxMeshHub, entry: NordluxConfigEntry, unicasts: list[int],
-                 colour: bool = False) -> None:
+                 colour: bool = False, colour_unicasts: set[int] | None = None) -> None:
         super().__init__(hub.coordinator)
         self._hub = hub
         self._unicasts = unicasts
+        self._colour_unicasts = set(colour_unicasts or ())
         self._targets = list(unicasts)
         self._reply_from = set(unicasts)
         self._setup_modes(colour)
@@ -230,6 +236,23 @@ class NordluxHouseLight(CoordinatorEntity, RestoreEntity, _NordluxCommands):
         await super().async_added_to_hass()
         if (last := await self.async_get_last_state()) is not None:
             self._restore_colour(last.attributes)
+        self.async_on_remove(self._hub.add_effect_listener(self.async_write_ha_state))
+
+    @property
+    def effect(self) -> str | None:
+        return self._hub.effect
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        effect = kwargs.get(ATTR_EFFECT)
+        if effect in EFFECTS:
+            self._last_command = time.monotonic()
+            self._attr_is_on = True
+            await self._hub.async_start_effect(effect, self._unicasts, self._colour_unicasts)
+            return
+        if effect == EFFECT_OFF and len(kwargs) == 1:
+            await self._hub.async_stop_effect()
+            return
+        await super().async_turn_on(**kwargs)
 
     @callback
     def _handle_coordinator_update(self) -> None:

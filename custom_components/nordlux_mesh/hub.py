@@ -19,10 +19,13 @@ from homeassistant.helpers.storage import Store
 
 from .const import (
     CONF_APPKEY, CONF_DEVICES, CONF_IV_INDEX, CONF_META, CONF_NETKEY, CONF_PROXIES, CONF_SRC, DOMAIN,
-    BATCH_WINDOW_S, IDLE_DISCONNECT_S, KEEPALIVE_S, SEQ_BLOCK, STORAGE_VERSION, USE_HOUSE_GROUP,
+    BATCH_WINDOW_S, EFFECT_DEAD_S, EFFECT_PROBE_S, IDLE_DISCONNECT_S, KEEPALIVE_S, SEQ_BLOCK, STORAGE_VERSION,
+    USE_HOUSE_GROUP,
 )
+from .effects import effect_frames
 from .mesh import (
     OP_CTL_GET, OP_CTL_SET, OP_CTL_STATUS, PROXY_SERVICE, STALE_AFTER_S, MeshNetwork, NoReplyError, ProxyLink,
+    nx_ctl_access, transition_byte,
 )
 from .nxadd import HOUSE_GROUP, NX_COMPANY, parse_nx_mfr
 
@@ -144,6 +147,13 @@ class NordluxMeshHub:
         # dropped, so clicking quickly through light modes never builds up a backlog (see _flush).
         self._command_id = 0
         self._latest: dict[int, int] = {}
+        # Light effects (effects.py), played on « Nordlux alle lamper ». Any other command stops them.
+        self.effect: str | None = None
+        self.effect_speed = 1.0  # set by the « Effekthastighed » number entity
+        self._effect_task: asyncio.Task | None = None
+        self._effect_listeners: list[Callable[[], None]] = []
+        self._probe_at = 0.0
+        self._probe_index = 0
         self._flush_task: asyncio.Task | None = None
         self._closed = False
         try:
@@ -207,6 +217,7 @@ class NordluxMeshHub:
     async def exclusive(self):
         """Accès exclusif au Bluetooth (mise à jour du firmware) : lien proxy fermé, commandes et lectures
         en attente jusqu'à la fin."""
+        await self.async_stop_effect()
         async with self._lock:
             self._cancel_idle()
             if self.link:
@@ -254,6 +265,8 @@ class NordluxMeshHub:
         so the bulbs react at the same time.
 
         `steps`: (destination, builder of the access payload). `reply_from`: unicasts expected to answer."""
+        if self.effect_running:
+            await self.async_stop_effect()
         fut: asyncio.Future = self.hass.loop.create_future()
         self._command_id += 1
         for dst, _ in steps:
@@ -326,6 +339,119 @@ class NordluxMeshHub:
             if not f.done():
                 f.set_result(None)
 
+    # ------------------------------------------------------------------ light effects
+    @property
+    def effect_running(self) -> bool:
+        return self._effect_task is not None and not self._effect_task.done()
+
+    @callback
+    def add_effect_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        self._effect_listeners.append(listener)
+        return lambda: self._effect_listeners.remove(listener)
+
+    def _effect_changed(self) -> None:
+        for listener in list(self._effect_listeners):
+            listener()
+
+    async def async_start_effect(self, name: str, lamps: list[int], colour_lamps: set[int]) -> None:
+        await self.async_stop_effect(notify=False)
+        self.effect = name
+        self._effect_task = self.hass.async_create_background_task(
+            self._run_effect(name, list(lamps), set(colour_lamps)), f"{DOMAIN} effect {name}")
+        self._effect_changed()
+
+    async def async_stop_effect(self, notify: bool = True) -> None:
+        task, self._effect_task = self._effect_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.wait([task])  # does not raise, even when the task ends cancelled
+        if self.effect is not None:
+            self.effect = None
+            if notify:
+                self._effect_changed()
+
+    async def _run_effect(self, name: str, lamps: list[int], colour: set[int]) -> None:
+        _LOGGER.debug("Effect %s started (%d bulbs, %d with colour)", name, len(lamps), len(colour))
+        try:
+            await self._effect_frame([(u, lambda link: link.nx_on_access()) for u in lamps], lamps)
+            next_at = time.monotonic()
+            for frame, interval in effect_frames(name, lamps):
+                steps = []
+                for u, rgb, pct in frame:
+                    if u in colour:
+                        steps.append((u, lambda link, rgb=rgb, pct=pct: link.nx_rgb_access(*rgb, pct)))
+                    else:
+                        steps.append((u, lambda link, pct=pct: link.nx_brightness_access(pct, transition_ms=0)))
+                await self._effect_frame(steps, lamps)
+                next_at += interval / max(0.1, self.effect_speed)
+                delay = next_at - time.monotonic()
+                if delay < 0:  # running late (slow link): carry on from now instead of rushing
+                    next_at, delay = time.monotonic(), 0
+                await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            _LOGGER.debug("Effect %s stopped", name)
+            raise
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Effect %s stopped by an error", name)
+            self.effect = None
+            self._effect_changed()
+
+    async def _effect_frame(self, steps: list[tuple[int, Callable[[ProxyLink], bytes]]], lamps: list[int]) -> None:
+        """Write one frame without waiting for replies. Every EFFECT_PROBE_S a status request goes to one
+        of the bulbs (in turn); if nothing has been heard for EFFECT_DEAD_S the link is reopened."""
+        assert self.link is not None
+        async with self._lock:
+            self._cancel_idle()
+            try:
+                if self._closed:
+                    return
+                await self._reserve_seq(len(steps) + 6)
+                link = self.link
+                items = [(dst, build(link)) for dst, build in steps]
+                now = time.monotonic()
+                if now - self._probe_at >= EFFECT_PROBE_S and lamps:
+                    self._probe_at = now
+                    self._probe_index = (self._probe_index + 1) % len(lamps)
+                    items.append((lamps[self._probe_index], OP_CTL_GET))
+                await link.send_nowait(items)
+                if time.monotonic() - link.last_rx > EFFECT_DEAD_S:
+                    _LOGGER.debug("Nothing heard from the bulbs for %.0f s during an effect: reopening the link",
+                                  time.monotonic() - link.last_rx)
+                    await link.close(clear_cache=True)
+            except Exception as err:  # noqa: BLE001 - the next frame reconnects
+                _LOGGER.debug("Effect frame failed: %s", err)
+                await self.link.close(clear_cache=True)
+            finally:
+                self._idle_unsub = async_call_later(self.hass, IDLE_DISCONNECT_S or KEEPALIVE_S, self._on_idle)
+
+    async def async_test_group(self) -> dict[str, Any]:
+        """Do the bulbs still carry out messages sent to the house group 0xC000? Sets them to 37 % white via
+        the group, reads their brightness back one by one, then restores the brightness they had."""
+        await self.async_stop_effect()
+        unicasts = sorted(self.house_unicasts)
+
+        def lightness(got: dict[int, bytes]) -> dict[int, int | None]:
+            return {u: (int.from_bytes(got[u][0:2], "little") if u in got and len(got[u]) >= 4 else None)
+                    for u in unicasts}
+
+        async def _test(link: ProxyLink) -> dict[str, Any]:
+            before = lightness(await link.send_many([(u, OP_CTL_GET) for u in unicasts], OP_CTL_STATUS, set(unicasts)))
+            await link.send_nowait([(HOUSE_GROUP, nx_ctl_access(37, 900, 0, link.next_tid()))])
+            await asyncio.sleep(1.5)
+            after = lightness(await link.send_many([(u, OP_CTL_GET) for u in unicasts], OP_CTL_STATUS, set(unicasts)))
+            restore = [(u, nx_ctl_access(v, 900, transition_byte(400), link.next_tid()) if v
+                        else link.nx_off_access()) for u, v in before.items() if v is not None]
+            if restore:
+                await link.send_many(restore, OP_CTL_STATUS, {u for u, _ in restore})
+            answered = [v for v in after.values() if v is not None]
+            return {
+                "group_works": bool(answered) and all(v == 37 for v in answered),
+                "before": {f"0x{u:04X}": v for u, v in before.items()},
+                "after_group_command": {f"0x{u:04X}": v for u, v in after.items()},
+            }
+
+        return await self.run(_test, needed=10 + 3 * len(unicasts))
+
     async def _keepalive(self) -> None:
         """Keep the proxy link open (like the Nordlux app) so commands go out without reconnecting:
         reconnects in the background if the bulb dropped the connection, then checks again later."""
@@ -371,6 +497,7 @@ class NordluxMeshHub:
                 await self.link.close(clear_cache=True)
 
     async def async_close(self) -> None:
+        await self.async_stop_effect()
         self._closed = True
         self._cancel_idle()
         if self.link:

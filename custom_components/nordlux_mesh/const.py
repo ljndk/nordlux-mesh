@@ -27,6 +27,10 @@ BATCH_WINDOW_S = 0.02
 # 05/12/2026: the bulbs stopped answering group messages, so each bulb gets its own message, written
 # back to back so they still react at practically the same time.
 USE_HOUSE_GROUP = False
+# Light effects: a status request to one bulb every EFFECT_PROBE_S; the link is reopened when nothing has been
+# heard from any bulb for EFFECT_DEAD_S.
+EFFECT_PROBE_S = 1.0
+EFFECT_DEAD_S = 3.0
 # Le SEQ est réservé par blocs : on enregistre la borne haute avant de l'atteindre, et on
 # repart de cette borne au démarrage, pour ne jamais réutiliser un SEQ après un redémarrage.
 SEQ_BLOCK = 64

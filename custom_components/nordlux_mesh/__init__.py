@@ -27,7 +27,7 @@ from .hub import NordluxMeshHub, adv_info, async_remove_light, entry_value, pars
 from .nxadd import model_info
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS = [Platform.LIGHT, Platform.SENSOR, Platform.UPDATE]
+PLATFORMS = [Platform.LIGHT, Platform.NUMBER, Platform.SENSOR, Platform.UPDATE]
 
 type NordluxConfigEntry = ConfigEntry[NordluxMeshHub]
 
@@ -92,6 +92,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: NordluxConfigEntry) -> b
         return found
 
     async def _async_update() -> dict:
+        # During a light effect the bulbs change several times a second: no state read (it would hold the
+        # link for 2 s and stall the effect); the last data is kept.
+        if hub.effect_running and hub.coordinator.data:
+            return hub.coordinator.data
         # read_at : début de la lecture ; une entité ignore une lecture commencée avant sa dernière commande.
         read_at = time.monotonic()
         if not names:
@@ -171,6 +175,13 @@ def _async_register_services(hass: HomeAssistant) -> None:
         r = await hub.run(lambda link: link.hsl_get(unicast), needed=4)
         return {"address": f"0x{unicast:04X}", "hsl_status": r.hex() if r is not None else None}
 
+    async def _test_group(call: ServiceCall) -> ServiceResponse:
+        result = await _hub_for(hass).async_test_group()
+        _LOGGER.warning("Nordlux group test: %s", result)
+        return result
+
+    hass.services.async_register(DOMAIN, "test_group", _test_group, schema=vol.Schema({}),
+                                 supports_response=SupportsResponse.ONLY)
     hass.services.async_register(DOMAIN, "sniff", _sniff, schema=vol.Schema(
         {vol.Optional("duration", default=30): vol.All(vol.Coerce(float), vol.Range(min=1, max=120))}),
         supports_response=SupportsResponse.ONLY)

@@ -173,6 +173,10 @@
     }
   },
   "services": {
+    "test_group": {
+      "name": "Test group messages",
+      "description": "Sets all lights to 37 % white with one message to the house group, reads their brightness back one by one, then restores it. Tells whether the lights still carry out group messages."
+    },
     "sniff": {
       "name": "Sniff mesh traffic",
       "description": "Logs every mesh message the proxy hears for a while. Change a colour in the Nordlux app meanwhile to capture the colour command.",
