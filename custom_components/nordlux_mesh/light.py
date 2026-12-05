@@ -243,6 +243,17 @@ class NordluxHouseLight(CoordinatorEntity, RestoreEntity, _NordluxCommands):
                     self._attr_brightness = max(1, min(255, round(min(max(on), 100) * 255 / 100)))
         self.async_write_ha_state()
 
+    @property
+    def available(self) -> bool:
+        # Not tied to the success of the last state read (CoordinatorEntity's default): a read that failed
+        # or was cancelled made this entity unavailable until the next read, and Home Assistant silently
+        # skips unavailable entities, so light modes did nothing for up to STATE_POLL_S (05/12/2026).
+        unresponsive = (self.coordinator.data or {}).get("unresponsive") or set()
+        return not set(self._unicasts) <= unresponsive
+
     async def _after_command(self) -> None:
-        # The individual bulbs only learn the new state from a read-back.
-        await self.coordinator.async_request_refresh()
+        # The individual bulbs only learn the new state from a read-back. It runs in the background:
+        # awaited here, it was cancelled together with the service call when an automation in
+        # « restart » mode switched again, and a cancelled read counts as a failed one.
+        self.hass.async_create_background_task(self.coordinator.async_request_refresh(),
+                                               f"{self.entity_id} read-back")

@@ -21,7 +21,9 @@ from .const import (
     CONF_APPKEY, CONF_DEVICES, CONF_IV_INDEX, CONF_META, CONF_NETKEY, CONF_PROXIES, CONF_SRC, DOMAIN,
     BATCH_WINDOW_S, IDLE_DISCONNECT_S, KEEPALIVE_S, SEQ_BLOCK, STORAGE_VERSION, USE_HOUSE_GROUP,
 )
-from .mesh import OP_CTL_GET, OP_CTL_SET, OP_CTL_STATUS, PROXY_SERVICE, STALE_AFTER_S, MeshNetwork, ProxyLink
+from .mesh import (
+    OP_CTL_GET, OP_CTL_SET, OP_CTL_STATUS, PROXY_SERVICE, STALE_AFTER_S, MeshNetwork, NoReplyError, ProxyLink,
+)
 from .nxadd import HOUSE_GROUP, NX_COMPANY, parse_nx_mfr
 
 _LOGGER = logging.getLogger(__name__)
@@ -208,10 +210,15 @@ class NordluxMeshHub:
             yield
 
     async def async_read_lightness(self, unicasts: list[int]) -> dict[int, int | None]:
-        """Luminosité réelle (%) de chaque ampoule, sur une seule connexion ; None si pas de réponse."""
+        """Luminosité réelle (%) de chaque ampoule ; None si pas de réponse.
+
+        Every bulb is asked at once and the answers are collected together (about 0.5 s instead of 0.5 s per
+        bulb), so a read holds the link, and delays light commands, as briefly as possible."""
         async def _read(link: ProxyLink) -> dict[int, int | None]:
-            return {u: await link.nx_read_lightness(u) for u in unicasts}
-        return await self.run(_read, needed=4 + 2 * len(unicasts))
+            got = await link.send_many([(u, OP_CTL_GET) for u in unicasts], OP_CTL_STATUS, set(unicasts))
+            return {u: (int.from_bytes(got[u][0:2], "little") if u in got and len(got[u]) >= 4 else None)
+                    for u in unicasts}
+        return await self.run(_read, needed=4 + len(unicasts))
 
     async def run(self, action: Callable[[ProxyLink], Awaitable[Any]], needed: int = 8) -> Any:
         """Exécute une commande sur le lien proxy (une seule à la fois, une nouvelle tentative).
@@ -272,10 +279,26 @@ class NordluxMeshHub:
                                            (time.monotonic() - queued) * 1000,
                                            "link already open" if was_connected else "had to connect",
                                            (started - queued - BATCH_WINDOW_S) * 1000))
+            # Some bulbs answered but not all. First ask a bulb that did answer: no answer means the link died
+            # in the middle of the batch, and NoReplyError makes run() reconnect and send everything again.
+            # An answer means the link works: send again, once, to the silent ones. Bulbs already known as
+            # unresponsive (e.g. switched off at the wall) are skipped.
+            unresponsive = (self.coordinator.data or {}).get("unresponsive") or set() if self.coordinator else set()
+            retry = reply_from - got.keys() - unresponsive
+            if got and retry and not USE_HOUSE_GROUP:
+                alive = next(iter(got))
+                await link.send_many([(alive, OP_CTL_GET)], OP_CTL_STATUS, {alive}, timeout=STALE_AFTER_S)
+                again = [(dst, build(link)) for dst, build in steps if dst in retry]
+                _LOGGER.debug("No status from %s: sending their commands again",
+                              ", ".join(f"0x{u:04X}" for u in sorted(retry)))
+                try:
+                    got.update(await link.send_many(again, OP_CTL_STATUS, retry, timeout=STALE_AFTER_S))
+                except NoReplyError:
+                    _LOGGER.debug("Still no status from %s", ", ".join(f"0x{u:04X}" for u in sorted(retry)))
             return got
 
         try:
-            await self.run(_send, needed=4 + len(steps))
+            await self.run(_send, needed=6 + 2 * len(steps))
         except Exception as err:  # noqa: BLE001
             for *_, f in batch:
                 if not f.done():

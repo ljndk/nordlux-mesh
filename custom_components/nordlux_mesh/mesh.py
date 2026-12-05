@@ -256,6 +256,12 @@ class ProxyLink:
                     self.net.iv = iv
         return r
 
+    def _discard_pending(self) -> None:
+        """Drop replies left over from earlier messages (late answers, the rest of a keep-alive probe) so
+        they are not taken as answers to the next one. Beacons are still processed."""
+        while not self._queue.empty():
+            self._handle(self._queue.get_nowait())
+
     async def _drain(self, timeout: float) -> None:
         end = time.monotonic() + timeout
         while (left := end - time.monotonic()) > 0:
@@ -279,6 +285,7 @@ class ProxyLink:
         the link was reopened), so the caller reconnects and sends again.
         `need_all=False` returns as soon as one bulb has answered (keep-alive probe)."""
         await self.open()
+        self._discard_pending()
         for dst, access in items:
             _LOGGER.debug("TX dst 0x%04X access %s", dst, access.hex())
             await self._write(self.net.access_pdu(dst, access))
@@ -311,6 +318,7 @@ class ProxyLink:
     async def send(self, dst: int, access: bytes, expect: bytes | None = None, timeout: float = 3.0) -> bytes | None:
         """Envoie un message d'accès ; si `expect` (opcode de statut) est donné, attend la réponse."""
         await self.open()
+        self._discard_pending()
         _LOGGER.debug("TX dst 0x%04X access %s", dst, access.hex())
         await self._write(self.net.access_pdu(dst, access))
         if expect is None:
