@@ -139,7 +139,11 @@ class NordluxMeshHub:
         self.last_seen: dict[int, Any] = {}  # adresse unicast -> datetime de la dernière réponse
         self.ota_running: set[int] = set()  # ampoules en cours de flashage (pas d'alerte « mode mise à jour »)
         # Light commands issued within BATCH_WINDOW_S are sent together (see async_command).
-        self._pending: list[tuple[list, set[int], asyncio.Future]] = []
+        self._pending: list[tuple[list, set[int], asyncio.Future, int]] = []
+        # Newest command id per bulb: a queued command that a newer one replaces before it is sent is
+        # dropped, so clicking quickly through light modes never builds up a backlog (see _flush).
+        self._command_id = 0
+        self._latest: dict[int, int] = {}
         self._flush_task: asyncio.Task | None = None
         self._closed = False
         try:
@@ -251,7 +255,10 @@ class NordluxMeshHub:
 
         `steps`: (destination, builder of the access payload). `reply_from`: unicasts expected to answer."""
         fut: asyncio.Future = self.hass.loop.create_future()
-        self._pending.append((steps, reply_from, fut))
+        self._command_id += 1
+        for dst, _ in steps:
+            self._latest[dst] = self._command_id
+        self._pending.append((steps, reply_from, fut, self._command_id))
         if self._flush_task is None:
             self._flush_task = self.hass.async_create_background_task(self._flush(), f"{DOMAIN} flush")
         await fut
@@ -260,12 +267,19 @@ class NordluxMeshHub:
         queued = time.monotonic()
         await asyncio.sleep(BATCH_WINDOW_S)
         batch, self._pending, self._flush_task = self._pending, [], None
-        steps = [step for b in batch for step in b[0]]
-        reply_from: set[int] = set().union(*(b[1] for b in batch))
-        _LOGGER.debug("Sending %d command(s) to %s in one batch", len(steps),
-                      ", ".join(f"0x{d:04X}" for d, _ in steps))
+        all_replies: set[int] = set().union(*(b[1] for b in batch))
 
         async def _send(link: ProxyLink):
+            # Decided once the link is ours (commands queued meanwhile count): only the newest command
+            # for each bulb is sent, older ones are already out of date.
+            steps = [(dst, build) for st, _, _, cid in batch for dst, build in st if self._latest.get(dst) == cid]
+            skipped = sum(len(b[0]) for b in batch) - len(steps)
+            reply_from = {dst for dst, _ in steps} & all_replies
+            _LOGGER.debug("Sending %d command(s) to %s in one batch%s", len(steps),
+                          ", ".join(f"0x{d:04X}" for d, _ in steps),
+                          f" ({skipped} replaced by newer commands, not sent)" if skipped else "")
+            if not steps:
+                return {}
             was_connected = link.connected
             started = time.monotonic()
             items = [(dst, build(link)) for dst, build in steps]
@@ -279,32 +293,36 @@ class NordluxMeshHub:
                                            (time.monotonic() - queued) * 1000,
                                            "link already open" if was_connected else "had to connect",
                                            (started - queued - BATCH_WINDOW_S) * 1000))
-            # Some bulbs answered but not all. First ask a bulb that did answer: no answer means the link died
-            # in the middle of the batch, and NoReplyError makes run() reconnect and send everything again.
-            # An answer means the link works: send again, once, to the silent ones. Bulbs already known as
+            # Some bulbs did not answer. Send their commands once more, together with a status request to a
+            # bulb that did answer. If nothing at all is heard, the link died in the middle of the batch:
+            # NoReplyError makes run() reconnect and send everything again. Bulbs already known as
             # unresponsive (e.g. switched off at the wall) are skipped.
             unresponsive = (self.coordinator.data or {}).get("unresponsive") or set() if self.coordinator else set()
             retry = reply_from - got.keys() - unresponsive
-            if got and retry and not USE_HOUSE_GROUP:
-                alive = next(iter(got))
-                await link.send_many([(alive, OP_CTL_GET)], OP_CTL_STATUS, {alive}, timeout=STALE_AFTER_S)
+            if retry and not USE_HOUSE_GROUP:
                 again = [(dst, build(link)) for dst, build in steps if dst in retry]
+                ask = set(retry)
+                if got:
+                    alive = next(iter(got))
+                    again.append((alive, OP_CTL_GET))
+                    ask.add(alive)
                 _LOGGER.debug("No status from %s: sending their commands again",
                               ", ".join(f"0x{u:04X}" for u in sorted(retry)))
-                try:
-                    got.update(await link.send_many(again, OP_CTL_STATUS, retry, timeout=STALE_AFTER_S))
-                except NoReplyError:
-                    _LOGGER.debug("Still no status from %s", ", ".join(f"0x{u:04X}" for u in sorted(retry)))
+                more = await link.send_many(again, OP_CTL_STATUS, ask)
+                got.update({u: v for u, v in more.items() if u in retry})
+                if retry - got.keys():
+                    _LOGGER.debug("Still no status from %s",
+                                  ", ".join(f"0x{u:04X}" for u in sorted(retry - got.keys())))
             return got
 
         try:
-            await self.run(_send, needed=6 + 2 * len(steps))
+            await self.run(_send, needed=6 + 2 * sum(len(b[0]) for b in batch))
         except Exception as err:  # noqa: BLE001
-            for *_, f in batch:
+            for _, _, f, _ in batch:
                 if not f.done():
                     f.set_exception(err)
             return
-        for *_, f in batch:
+        for _, _, f, _ in batch:
             if not f.done():
                 f.set_result(None)
 
