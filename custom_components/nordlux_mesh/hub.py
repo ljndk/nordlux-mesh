@@ -147,6 +147,10 @@ class NordluxMeshHub:
         # dropped, so clicking quickly through light modes never builds up a backlog (see _flush).
         self._command_id = 0
         self._latest: dict[int, int] = {}
+        # Does a brightness / colour message alone switch an off bulb on? None = not seen yet. Learned from
+        # the bulbs' replies (light.py): when it does, no separate "on" message is sent first, so the bulb
+        # does not flash its previous colour before the new one.
+        self.level_switches_on: dict[str, bool | None] = {"white": None, "rgb": None}
         # Light effects (effects.py), played on « Nordlux alle lamper ». Any other command stops them.
         self.effect: str | None = None
         self.effect_speed = 1.0  # set by the « Effekthastighed » number entity
@@ -259,12 +263,14 @@ class NordluxMeshHub:
                 self._idle_unsub = async_call_later(self.hass, IDLE_DISCONNECT_S or KEEPALIVE_S, self._on_idle)
 
     async def async_command(self, steps: list[tuple[int, Callable[[ProxyLink], bytes]]],
-                            reply_from: set[int]) -> None:
+                            reply_from: set[int]) -> dict[int, bytes]:
         """Queue light commands; commands queued within BATCH_WINDOW_S (e.g. every light of a Home
         Assistant group) are written back to back in one run, then the replies are awaited together,
         so the bulbs react at the same time.
 
-        `steps`: (destination, builder of the access payload). `reply_from`: unicasts expected to answer."""
+        `steps`: (destination, builder of the access payload). `reply_from`: unicasts expected to answer.
+        Returns the Light CTL Status payload each bulb of `reply_from` answered with (bulbs that did not
+        answer are missing)."""
         if self.effect_running:
             await self.async_stop_effect()
         fut: asyncio.Future = self.hass.loop.create_future()
@@ -274,7 +280,8 @@ class NordluxMeshHub:
         self._pending.append((steps, reply_from, fut, self._command_id))
         if self._flush_task is None:
             self._flush_task = self.hass.async_create_background_task(self._flush(), f"{DOMAIN} flush")
-        await fut
+        got = await fut
+        return {u: v for u, v in (got or {}).items() if u in reply_from}
 
     async def _flush(self) -> None:
         queued = time.monotonic()
@@ -329,7 +336,7 @@ class NordluxMeshHub:
             return got
 
         try:
-            await self.run(_send, needed=6 + 2 * sum(len(b[0]) for b in batch))
+            got = await self.run(_send, needed=6 + 2 * sum(len(b[0]) for b in batch))
         except Exception as err:  # noqa: BLE001
             for _, _, f, _ in batch:
                 if not f.done():
@@ -337,7 +344,7 @@ class NordluxMeshHub:
             return
         for _, _, f, _ in batch:
             if not f.done():
-                f.set_result(None)
+                f.set_result(dict(got or {}))
 
     # ------------------------------------------------------------------ light effects
     @property

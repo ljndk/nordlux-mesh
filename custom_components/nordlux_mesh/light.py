@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 
@@ -31,6 +32,8 @@ from .entity import light_device_info, light_meta
 from .hub import NordluxMeshHub, entry_value, parse_devices
 from .mesh import OP_CTL_GET
 from .nxadd import HOUSE_GROUP, model_info
+
+_LOGGER = logging.getLogger(__name__)
 
 DEFAULT_TRANSITION_MS = 400  # valeur utilisée par l'app
 
@@ -55,6 +58,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: NordluxConfigEntry,
 
 def _pct(brightness: int) -> int:
     return max(1, min(100, round(brightness * 100 / 255)))
+
+
+def _status_lightness(payload: bytes) -> int | None:
+    """Lightness (%) from a Light CTL Status payload: the target when the status carries one (a transition
+    is running), otherwise the present lightness. 0 = the bulb is off."""
+    if len(payload) >= 8:
+        return int.from_bytes(payload[4:6], "little")
+    if len(payload) >= 2:
+        return int.from_bytes(payload[0:2], "little")
+    return None
+
+
+def _ordered(targets: list[int], builders: list) -> list:
+    """One message per bulb and step, ordered step by step: every bulb gets step 1, then every bulb gets
+    step 2, ... Ordered bulb by bulb, bulb 1 got all its messages before bulb 2 got any, so the bulbs
+    changed one after another."""
+    return [(dst, build) for build in builders for dst in targets]
 
 
 class _NordluxCommands(LightEntity):
@@ -100,23 +120,36 @@ class _NordluxCommands(LightEntity):
         else:
             mode = self._attr_color_mode
 
-        builders = []
+        # `level`: the messages that set the colour or brightness. A separate "on" message before them made
+        # an off bulb light up in its previous colour for a moment (the "on" has no transition), so "on" is
+        # only sent first when the bulbs are known to need it (hub.level_switches_on, learned below).
+        level: list = []
         if mode == ColorMode.RGB:
+            kind = "rgb"
             rgb = tuple(rgb or self._attr_rgb_color or (255, 255, 255))
             pct = _pct(brightness if brightness is not None else (self._attr_brightness or 255))
-            if not self._attr_is_on:
-                builders.append(lambda link: link.nx_on_access())
-            builders.append(lambda link: link.nx_rgb_access(*rgb, pct))
+            level.append(lambda link: link.nx_rgb_access(*rgb, pct))
             # The colour message has no reply: a CTL Get keeps the link waiting for the bulbs' status.
-            builders.append(lambda link: OP_CTL_GET)
+            level.append(lambda link: OP_CTL_GET)
         else:
+            kind = "white"
             force_white = ATTR_WHITE in kwargs or self._attr_color_mode == ColorMode.RGB and brightness is not None
-            if brightness is None or not self._attr_is_on:
-                builders.append(lambda link: link.nx_on_access())
             if brightness is not None or force_white:
                 pct = _pct(brightness if brightness is not None else (self._attr_brightness or 255))
-                builders.append(lambda link: link.nx_brightness_access(pct, transition_ms=transition_ms))
-        steps = [(dst, build) for dst in self._targets for build in builders]
+                level.append(lambda link: link.nx_brightness_access(pct, transition_ms=transition_ms))
+
+        def on(link):
+            return link.nx_on_access()
+
+        if not level:  # plain "turn on": the bulbs come back as they were
+            builders, trying_without_on = [on], False
+        elif self._attr_is_on:
+            builders, trying_without_on = level, False
+        elif self._hub.level_switches_on[kind] is False:
+            builders, trying_without_on = [on, *level], False
+        else:
+            builders, trying_without_on = level, True
+        steps = _ordered(self._targets, builders)
         # Show the new state right away (optimistic); the bulbs' replies are awaited afterwards.
         previous = self._snapshot()
         if mode == ColorMode.RGB:
@@ -127,22 +160,43 @@ class _NordluxCommands(LightEntity):
             self._attr_brightness = brightness
         self._attr_is_on = True
         self.async_write_ha_state()
-        await self._run_or_revert(steps, previous)
+        got = await self._run_or_revert(steps, previous, after=not trying_without_on)
+        if trying_without_on:
+            await self._check_switched_on(kind, level, got, previous)
+
+    async def _check_switched_on(self, kind: str, level: list, got: dict[int, bytes],
+                                 previous: dict[str, Any]) -> None:
+        """The bulbs were off and got only the colour / brightness message. Bulbs that answer that they are
+        still off get "on" plus the same message again at once, and from then on "on" is sent first
+        (remembered until Home Assistant restarts). If they came on, "on" is never sent before a level."""
+        lightness = {u: _status_lightness(p) for u, p in got.items()}
+        still_off = [u for u in self._targets if lightness.get(u) == 0]
+        if still_off:
+            if self._hub.level_switches_on[kind] is not False:
+                _LOGGER.info("A %s message alone does not switch Nordlux bulbs on: sending \"on\" first from now on",
+                             kind)
+            self._hub.level_switches_on[kind] = False
+            await self._run_or_revert(_ordered(still_off, [lambda link: link.nx_on_access(), *level]), previous)
+            return
+        if any(v for v in lightness.values()) and self._hub.level_switches_on[kind] is None:
+            _LOGGER.info("A %s message alone switches Nordlux bulbs on: no separate \"on\" message is sent", kind)
+            self._hub.level_switches_on[kind] = True
+        await self._after_command()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._last_command = time.monotonic()
         previous = self._snapshot()
         self._attr_is_on = False
         self.async_write_ha_state()
-        await self._run_or_revert([(dst, lambda link: link.nx_off_access()) for dst in self._targets], previous)
+        await self._run_or_revert(_ordered(self._targets, [lambda link: link.nx_off_access()]), previous)
 
     def _snapshot(self) -> dict[str, Any]:
         return {"is_on": self._attr_is_on, "brightness": self._attr_brightness,
                 "color_mode": self._attr_color_mode, "rgb": getattr(self, "_attr_rgb_color", None)}
 
-    async def _run_or_revert(self, steps: list, previous: dict[str, Any]) -> None:
+    async def _run_or_revert(self, steps: list, previous: dict[str, Any], after: bool = True) -> dict[int, bytes]:
         try:
-            await self._hub.async_command(steps, self._reply_from)
+            got = await self._hub.async_command(steps, self._reply_from)
         except Exception:
             self._attr_is_on = previous["is_on"]
             self._attr_brightness = previous["brightness"]
@@ -151,7 +205,9 @@ class _NordluxCommands(LightEntity):
                 self._attr_rgb_color = previous["rgb"]
             self.async_write_ha_state()
             raise
-        await self._after_command()
+        if after:
+            await self._after_command()
+        return got
 
     async def _after_command(self) -> None:
         """Hook after a successful command (the house light requests a read-back)."""
