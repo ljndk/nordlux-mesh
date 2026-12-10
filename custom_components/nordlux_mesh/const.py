@@ -23,10 +23,11 @@ IDLE_DISCONNECT_S = 0
 KEEPALIVE_S = 20
 # Light commands issued within this window are sent together (all lights of a group at once).
 BATCH_WINDOW_S = 0.02
-# Send identical commands for every bulb once to the house group 0xC000 (like the app). Off since
-# 05/12/2026: the bulbs stopped answering group messages, so each bulb gets its own message, written
-# back to back so they still react at practically the same time.
-USE_HOUSE_GROUP = False
+# Send identical commands for every bulb once to the house group 0xC000 (like the app), so all bulbs
+# change at the same instant. The bulbs carry out group messages but do not answer them (test_group,
+# 10/12/2026), so each bulb is then asked for its status by its own address and sent the command again
+# if it missed it. Sent one message per bulb instead, the proxy relays them about 0.3 s apart.
+USE_HOUSE_GROUP = True
 # Light effects: a status request to one bulb every EFFECT_PROBE_S; the link is reopened when nothing has been
 # heard from any bulb for EFFECT_DEAD_S.
 EFFECT_PROBE_S = 1.0

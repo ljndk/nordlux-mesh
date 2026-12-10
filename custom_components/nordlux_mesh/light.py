@@ -29,7 +29,7 @@ from . import NordluxConfigEntry
 from .const import CONF_DEVICES
 from .effects import EFFECTS
 from .entity import light_device_info, light_meta
-from .hub import NordluxMeshHub, entry_value, parse_devices
+from .hub import NordluxMeshHub, entry_value, parse_devices, status_lightness
 from .mesh import OP_CTL_GET
 from .nxadd import HOUSE_GROUP, model_info
 
@@ -58,16 +58,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: NordluxConfigEntry,
 
 def _pct(brightness: int) -> int:
     return max(1, min(100, round(brightness * 100 / 255)))
-
-
-def _status_lightness(payload: bytes) -> int | None:
-    """Lightness (%) from a Light CTL Status payload: the target when the status carries one (a transition
-    is running), otherwise the present lightness. 0 = the bulb is off."""
-    if len(payload) >= 8:
-        return int.from_bytes(payload[4:6], "little")
-    if len(payload) >= 2:
-        return int.from_bytes(payload[0:2], "little")
-    return None
 
 
 def _ordered(targets: list[int], builders: list) -> list:
@@ -169,7 +159,7 @@ class _NordluxCommands(LightEntity):
         """The bulbs were off and got only the colour / brightness message. Bulbs that answer that they are
         still off get "on" plus the same message again at once, and from then on "on" is sent first
         (remembered until Home Assistant restarts). If they came on, "on" is never sent before a level."""
-        lightness = {u: _status_lightness(p) for u, p in got.items()}
+        lightness = {u: status_lightness(p) for u, p in got.items()}
         still_off = [u for u in self._targets if lightness.get(u) == 0]
         if still_off:
             if self._hub.level_switches_on[kind] is not False:

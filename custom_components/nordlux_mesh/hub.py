@@ -24,8 +24,8 @@ from .const import (
 )
 from .effects import effect_frames
 from .mesh import (
-    OP_CTL_GET, OP_CTL_SET, OP_CTL_STATUS, PROXY_SERVICE, STALE_AFTER_S, MeshNetwork, NoReplyError, ProxyLink,
-    nx_ctl_access, transition_byte,
+    NX_COLOUR_OP, NX_TEMP_OFF, NX_TEMP_ON, OP_CTL_GET, OP_CTL_SET, OP_CTL_STATUS, PROXY_SERVICE, STALE_AFTER_S,
+    MeshNetwork, NoReplyError, ProxyLink, nx_ctl_access, transition_byte,
 )
 from .nxadd import HOUSE_GROUP, NX_COMPANY, parse_nx_mfr
 
@@ -111,19 +111,49 @@ def _without_tid(access: bytes) -> bytes:
     return access
 
 
-def coalesce_to_group(items: list[tuple[int, bytes]], house: set[int]) -> list[tuple[int, bytes]]:
+def status_lightness(payload: bytes) -> int | None:
+    """Lightness (%) from a Light CTL Status payload: the target when the status carries one (a transition
+    is running), otherwise the present lightness. 0 = the bulb is off."""
+    if len(payload) >= 8:
+        return int.from_bytes(payload[4:6], "little")
+    if len(payload) >= 2:
+        return int.from_bytes(payload[0:2], "little")
+    return None
+
+
+def expected_lightness(access: bytes) -> Callable[[int], bool] | None:
+    """What a bulb's status should say once it has carried out `access` (None: nothing to check)."""
+    if access[:2] == OP_CTL_SET and len(access) >= 6:
+        lightness = int.from_bytes(access[2:4], "little")
+        temperature = int.from_bytes(access[4:6], "little")
+        if temperature == NX_TEMP_OFF:
+            return lambda v: v == 0
+        if temperature == NX_TEMP_ON:
+            return lambda v: v > 0
+        return lambda v: v == lightness
+    if access[:3] == NX_COLOUR_OP:
+        return lambda v: v > 0
+    return None
+
+
+def coalesce_to_group(items: list[tuple[int, bytes]], house: set[int]) -> list[tuple[int, bytes]] | None:
     """If every bulb of the house gets exactly the same command(s), send them once to the house group
-    instead: one mesh message makes all bulbs react at the same instant, like the Nordlux app."""
+    instead: one mesh message makes all bulbs react at the same instant, like the Nordlux app. Sent one by
+    one, the proxy relays them about 0.3 s apart, so the last bulb changed seconds after the first.
+
+    The bulbs carry out group messages but do not answer them (05/12/2026 and 10/12/2026), so each bulb
+    is then asked for its status by its own address. Returns None when the batch cannot be grouped."""
     per_dst: dict[int, list[bytes]] = {}
     for dst, access in items:
-        per_dst.setdefault(dst, []).append(access)
-    if len(house) < 2 or set(per_dst) != house:
-        return items
+        if access != OP_CTL_GET:
+            per_dst.setdefault(dst, []).append(access)
+    if len(house) < 2 or set(per_dst) != house or {d for d, _ in items} != house:
+        return None
     first = next(iter(per_dst.values()))
     pattern = [_without_tid(a) for a in first]
     if any([_without_tid(a) for a in accesses] != pattern for accesses in per_dst.values()):
-        return items
-    return [(HOUSE_GROUP, a) for a in first]
+        return None
+    return [(HOUSE_GROUP, a) for a in first] + [(u, OP_CTL_GET) for u in sorted(house)]
 
 
 class NordluxMeshHub:
@@ -303,34 +333,40 @@ class NordluxMeshHub:
             was_connected = link.connected
             started = time.monotonic()
             items = [(dst, build(link)) for dst, build in steps]
-            if USE_HOUSE_GROUP:
-                items = coalesce_to_group(items, self.house_unicasts)
-                if len(items) < len(steps):
-                    _LOGGER.debug("Same command for every bulb: sent once to the house group 0x%04X", HOUSE_GROUP)
-            got = await link.send_many(items, OP_CTL_STATUS, reply_from,
+            grouped = coalesce_to_group(items, self.house_unicasts) if USE_HOUSE_GROUP else None
+            if grouped:
+                _LOGGER.debug("Same command for every bulb: sent once to the house group 0x%04X", HOUSE_GROUP)
+            got = await link.send_many(grouped or items, OP_CTL_STATUS, reply_from,
                                        on_written=lambda: _LOGGER.debug(
                                            "Batch written %.0f ms after the command (%s, lock wait %.0f ms)",
                                            (time.monotonic() - queued) * 1000,
                                            "link already open" if was_connected else "had to connect",
                                            (started - queued - BATCH_WINDOW_S) * 1000))
-            # Some bulbs did not answer. Send their commands once more, together with a status request to a
-            # bulb that did answer. If nothing at all is heard, the link died in the middle of the batch:
+            # Some bulbs did not answer, or (group message) answered that they did not carry it out. Send
+            # their commands once more to their own address, together with a status request to a bulb that
+            # did answer. If nothing at all is heard, the link died in the middle of the batch:
             # NoReplyError makes run() reconnect and send everything again. Bulbs already known as
             # unresponsive (e.g. switched off at the wall) are skipped.
             unresponsive = (self.coordinator.data or {}).get("unresponsive") or set() if self.coordinator else set()
             retry = reply_from - got.keys() - unresponsive
-            if retry and not USE_HOUSE_GROUP:
+            if grouped:
+                for dst, access in items:
+                    check = expected_lightness(access)
+                    value = status_lightness(got[dst]) if dst in got else None
+                    if check and value is not None and not check(value):
+                        retry.add(dst)
+            if retry:
                 again = [(dst, build(link)) for dst, build in steps if dst in retry]
                 ask = set(retry)
                 if got:
                     alive = next(iter(got))
                     again.append((alive, OP_CTL_GET))
                     ask.add(alive)
-                _LOGGER.debug("No status from %s: sending their commands again",
+                _LOGGER.debug("No (matching) status from %s: sending their commands again",
                               ", ".join(f"0x{u:04X}" for u in sorted(retry)))
                 more = await link.send_many(again, OP_CTL_STATUS, ask)
                 got.update({u: v for u, v in more.items() if u in retry})
-                if retry - got.keys():
+                if retry - more.keys():
                     _LOGGER.debug("Still no status from %s",
                                   ", ".join(f"0x{u:04X}" for u in sorted(retry - got.keys())))
             return got
