@@ -451,6 +451,10 @@ class NordluxMeshHub:
                 await self._reserve_seq(len(steps) + 6)
                 link = self.link
                 items = [(dst, build(link)) for dst, build in steps]
+                # Every bulb of the house gets the same colour: one group message, so they change at once.
+                if (len(items) == len(self.house_unicasts) > 1 and {d for d, _ in items} == self.house_unicasts
+                        and len({_without_tid(a) for _, a in items}) == 1):
+                    items = [(HOUSE_GROUP, items[0][1])]
                 now = time.monotonic()
                 if now - self._probe_at >= EFFECT_PROBE_S and lamps:
                     self._probe_at = now

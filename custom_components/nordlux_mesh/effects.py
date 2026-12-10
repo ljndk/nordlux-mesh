@@ -1,4 +1,4 @@
-"""Light effects (Party, Strobe, Chase, Regnbue, Skiftevis, Puls) for « Nordlux alle lamper ».
+"""Light effects (Party, DJ, Strobe, Chase, Regnbue, Skiftevis, Puls) for « Nordlux alle lamper ».
 
 Each effect is a generator of frames. A frame lists only the bulbs that change: (unicast, rgb, brightness %).
 The hub writes a frame without waiting for replies (the bulbs answer one at a time, about 0.33 s apart, which
@@ -17,7 +17,11 @@ CHASE = "Chase"
 RAINBOW = "Regnbue"
 ALTERNATE = "Skiftevis"
 PULSE = "Puls"
-EFFECTS = [PARTY, STROBE, CHASE, RAINBOW, ALTERNATE, PULSE]
+DJ = "DJ"
+EFFECTS = [PARTY, DJ, STROBE, CHASE, RAINBOW, ALTERNATE, PULSE]
+
+# DJ: beats per minute at 100 % speed.
+DJ_BPM = 128
 
 # Seconds between frames at 100 % speed (the speed setting divides these).
 INTERVAL_S = {STROBE: 0.25, CHASE: 0.35, RAINBOW: 0.3, ALTERNATE: 0.6, PULSE: 0.2}
@@ -98,6 +102,75 @@ def pulse(lamps: list[int], rng: random.Random) -> Iterator[Frame]:
             yield [(u, c, pct) for u in lamps]
 
 
+def dj(lamps: list[int], rng: random.Random) -> Iterator[tuple[Frame, float]]:
+    """A light show in time with a 4/4 beat: random sections of 2 bars (8 beats), each frame paired with how
+    many beats to wait after it. Most frames give every bulb the same colour, so the hub sends them once to
+    the house group and all bulbs flash at the same instant.
+
+    drop: a new colour on every beat, dark in between. strobe: eighth-note flashes. split: two colours across
+    the bulbs, swapped on every beat. chase: one bulb lit per eighth note, back and forth. build: flashes on
+    beats, then eighth notes, then sixteenth notes, always followed by a drop."""
+    colours = _colours(rng)
+
+    def every(c, pct=100):
+        return [(u, c, pct) for u in lamps]
+
+    def drop():
+        for _ in range(8):
+            c = next(colours)
+            yield every(c), 0.5
+            yield every(c, DARK_PCT), 0.5
+
+    def strobe_section():
+        c = next(colours)
+        for beat in range(8):
+            if beat == 4:
+                c = next(colours)
+            for _ in range(2):
+                yield every(c), 0.25
+                yield every(c, DARK_PCT), 0.25
+
+    def split():
+        a, b = next(colours), next(colours)
+        for beat in range(8):
+            if beat == 4:
+                a, b = next(colours), next(colours)
+            first, second = (a, b) if beat % 2 == 0 else (b, a)
+            yield [(u, first if i % 2 == 0 else second, 100) for i, u in enumerate(lamps)], 1.0
+
+    def chase_section():
+        c = next(colours)
+        order = lamps + lamps[-2:0:-1] if len(lamps) > 2 else lamps
+        yield every(c, DARK_PCT), 0.0
+        prev = None
+        for step in range(16):
+            u = order[step % len(order)]
+            if step == 8:
+                c = next(colours)
+            frame = [(u, c, 100)]
+            if prev is not None and prev != u:
+                frame.append((prev, c, DARK_PCT))
+            prev = u
+            yield frame, 0.5
+
+    def build():
+        c = next(colours)
+        for beats, count in ((1.0, 4), (0.5, 4), (0.25, 8)):
+            for _ in range(count):
+                yield every(c), beats / 2
+                yield every(c, DARK_PCT), beats / 2
+            c = next(colours)
+
+    sections = {"drop": drop, "strobe": strobe_section, "split": split, "chase": chase_section, "build": build}
+    last = None
+    while True:
+        name = rng.choice([k for k in sections if k != last])
+        last = name
+        yield from sections[name]()
+        if name == "build":
+            yield from drop()
+
+
 GENERATORS = {STROBE: strobe, CHASE: chase, RAINBOW: rainbow, ALTERNATE: alternate, PULSE: pulse}
 
 
@@ -106,6 +179,10 @@ def effect_frames(name: str, lamps: list[int], rng: random.Random | None = None,
     """Frames of an effect with the base interval to wait after each one. Party plays the other effects in
     turn (random order, PARTY_SWITCH_S each); `clock` (a function returning seconds) is only used by Party."""
     rng = rng or random.Random()
+    if name == DJ:
+        beat_s = 60 / DJ_BPM
+        for frame, beats in dj(lamps, rng):
+            yield frame, beats * beat_s
     if name != PARTY:
         gen = GENERATORS[name](lamps, rng)
         while True:
