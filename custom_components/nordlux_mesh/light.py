@@ -41,6 +41,8 @@ DEFAULT_TRANSITION_MS = 400  # valeur utilisée par l'app
 # this long after. Sent right after "on", even with the bulb's own delay field set, a group fade was
 # ignored and the bulbs stayed at the "on" level (log of 14/12/2026); 0.8 s after it, it worked.
 ON_THEN_FADE_GAP_S = 0.7
+# The group entity's read-back of every bulb waits this long after a command.
+READ_BACK_AFTER_S = 4.0
 # Fades at least this long, on an off bulb, are sent as "on" then the fade.
 ON_THEN_FADE_MIN_MS = 1000
 
@@ -374,5 +376,9 @@ class NordluxHouseLight(CoordinatorEntity, RestoreEntity, _NordluxCommands):
         # The individual bulbs only learn the new state from a read-back. It runs in the background:
         # awaited here, it was cancelled together with the service call when an automation in
         # « restart » mode switched again, and a cancelled read counts as a failed one.
-        self.hass.async_create_background_task(self.coordinator.async_request_refresh(),
-                                               f"{self.entity_id} read-back")
+        async def _later() -> None:
+            # Not at once: the command's own check is asking the bulbs then, and two rounds of questions
+            # plus their answers crowded the mesh enough to lose the next command (14/12/2026).
+            await asyncio.sleep(READ_BACK_AFTER_S)
+            await self.coordinator.async_request_refresh()
+        self.hass.async_create_background_task(_later(), f"{self.entity_id} read-back")

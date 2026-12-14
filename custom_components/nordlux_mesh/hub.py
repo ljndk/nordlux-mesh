@@ -129,6 +129,13 @@ def access_delay_s(access: bytes) -> float:
     return 0.0
 
 
+# Status questions are spread out: six asked back to back (and their six answers, relayed through the
+# mesh) kept it busy for seconds, and a light command sent meanwhile was lost by most bulbs (14/12/2026).
+ASK_SPACING_S = 0.12
+# After a group command, the mesh is left alone this long before the bulbs are asked whether they got it.
+GROUP_CHECK_SETTLE_S = 0.8
+
+
 def reply_timeout(count: int) -> float:
     """How long to wait for `count` bulbs to answer: they answer one after another, about 0.3-0.4 s apart."""
     return max(1.5, 0.6 + REPLY_SPACING_S * count)
@@ -279,14 +286,10 @@ class NordluxMeshHub:
         wanted = set(unicasts)
         got: dict[int, bytes] = {}
         for attempt in (1, 2):
-            async def _ask(link: ProxyLink, reopen: bool = attempt == 2) -> float:
-                if reopen:  # nothing heard at all the first time: the link is probably stale
-                    await link.close(clear_cache=True)
-                asked = time.monotonic()
-                await link.write([(u, OP_CTL_GET) for u in unicasts])
-                return asked
-            asked = await self.run(_ask, needed=4 + len(unicasts))
-            got = await self.link.wait_statuses(wanted, asked, reply_timeout(len(unicasts)))
+            if attempt == 2:  # nothing heard at all the first time: the link is probably stale
+                await self.run(self._close_link)
+            asked = await self._ask_status(wanted)
+            got = await self.link.wait_statuses(wanted, asked, reply_timeout(len(unicasts)) + ASK_SPACING_S * len(unicasts))
             if got:
                 break
             _LOGGER.debug("No bulb answered the state read (try %d)", attempt)
@@ -406,11 +409,16 @@ class NordluxMeshHub:
         return await self.run(_write, needed=6 + 2 * len(steps))
 
     async def _ask_status(self, unicasts: set[int]) -> float:
-        async def _ask(link: ProxyLink) -> float:
-            asked = time.monotonic()
-            await link.write([(u, OP_CTL_GET) for u in sorted(unicasts)])
-            return asked
-        return await self.run(_ask, needed=2 + len(unicasts))
+        """Ask each bulb for its state, ASK_SPACING_S apart; the link is held only for each single write,
+        so commands go out in between. Returns when the first question was written."""
+        asked = time.monotonic()
+        for i, u in enumerate(sorted(unicasts)):
+            if i:
+                await asyncio.sleep(ASK_SPACING_S)
+            async def _ask(link: ProxyLink, u: int = u) -> None:
+                await link.write([(u, OP_CTL_GET)])
+            await self.run(_ask, needed=3)
+        return asked
 
     async def _check(self, steps: list, items: list[tuple[int, bytes]], grouped: bool, reply_from: set[int],
                      written_at: float, cid_of: dict[int, int]) -> dict[int, bytes]:
@@ -438,11 +446,12 @@ class NordluxMeshHub:
 
         since = written_at
         if grouped:
-            # Give delayed messages time to be carried out before asking.
-            if delay:
-                await asyncio.sleep(delay + 0.1)
+            # Leave the mesh alone while the group message (and its copies) spreads, and give delayed
+            # messages time to be carried out, before asking.
+            await asyncio.sleep(delay + GROUP_CHECK_SETTLE_S)
             since = await self._ask_status(reply_from)
-        got = await self.link.wait_statuses(reply_from, since, reply_timeout(len(reply_from)) + delay, accept)
+        got = await self.link.wait_statuses(reply_from, since, reply_timeout(len(reply_from)) + delay
+                                            + ASK_SPACING_S * len(reply_from), accept)
         if not got:
             _LOGGER.debug("Nothing heard from any bulb after a command: reopening the link and sending again")
             await self.run(self._close_link)
