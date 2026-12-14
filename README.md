@@ -64,7 +64,7 @@ Intégration Home Assistant pour piloter **localement**, sans le cloud Nordlux, 
 
 ## Fonctionnalités
 
-- Une entité `light` par ampoule : marche/arrêt et luminosité (avec transition), avec relecture périodique de l'état réel.
+- Une entité `light` par ampoule : marche/arrêt et luminosité (avec transition) et, pour les modèles couleur, température de blanc 2200–6500 K (avec transition), avec relecture périodique de l'état réel.
 - Connexion au réseau mesh via le Bluetooth de Home Assistant : adaptateur local ou **proxy Bluetooth ESPHome** en mode actif.
 - Configuration automatique depuis le compte Nordlux (clés, ampoules et proxys), ou saisie manuelle.
 - Ajout d'une ampoule réinitialisée directement depuis Home Assistant, sans l'app Nordlux, et suppression avec réinitialisation à distance.

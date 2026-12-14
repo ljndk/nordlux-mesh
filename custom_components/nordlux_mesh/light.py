@@ -16,8 +16,8 @@ import time
 from typing import Any
 
 from homeassistant.components.light import (
-    ATTR_BRIGHTNESS, ATTR_EFFECT, ATTR_RGB_COLOR, ATTR_TRANSITION, ATTR_WHITE, EFFECT_OFF, ColorMode, LightEntity,
-    LightEntityFeature,
+    ATTR_BRIGHTNESS, ATTR_COLOR_TEMP_KELVIN, ATTR_EFFECT, ATTR_RGB_COLOR, ATTR_TRANSITION, ATTR_WHITE, EFFECT_OFF,
+    ColorMode, LightEntity, LightEntityFeature,
 )
 from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant, callback
@@ -36,6 +36,20 @@ from .nxadd import HOUSE_GROUP, model_info
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_TRANSITION_MS = 400  # valeur utilisée par l'app
+
+# White colour temperature of the colour models (catalogue range 2200–6500 K). It travels in the same Light CTL
+# Set as the brightness (temperature field = 800 + shade in %), so the bulb fades both together. The white
+# mode keeps the shade the integration always sent (100 %).
+MIN_KELVIN, MAX_KELVIN = 2200, 6500
+WARM_SHADE_PCT = 0  # shade sent for MIN_KELVIN; the other end of the range gets 100 - WARM_SHADE_PCT
+WHITE_SHADE_PCT = 100
+
+
+def _shade_pct(kelvin: int) -> int:
+    """Shade (0–100 %) of the Light CTL temperature field for a colour temperature in kelvin."""
+    k = max(MIN_KELVIN, min(MAX_KELVIN, int(kelvin)))
+    warm_to_cool = (k - MIN_KELVIN) / (MAX_KELVIN - MIN_KELVIN)
+    return round(abs(WARM_SHADE_PCT - 100 * warm_to_cool))
 
 
 def is_colour_model(entry: NordluxConfigEntry, unicast: int) -> bool:
@@ -83,9 +97,12 @@ class _NordluxCommands(LightEntity):
     def _setup_modes(self, colour: bool) -> None:
         self._colour = colour
         if colour:
-            self._attr_supported_color_modes = {ColorMode.RGB, ColorMode.WHITE}
+            self._attr_supported_color_modes = {ColorMode.COLOR_TEMP, ColorMode.RGB, ColorMode.WHITE}
             self._attr_color_mode = ColorMode.WHITE
             self._attr_rgb_color = (255, 255, 255)
+            self._attr_min_color_temp_kelvin = MIN_KELVIN
+            self._attr_max_color_temp_kelvin = MAX_KELVIN
+            self._attr_color_temp_kelvin = MAX_KELVIN
         else:
             self._attr_supported_color_modes = {ColorMode.BRIGHTNESS}
             self._attr_color_mode = ColorMode.BRIGHTNESS
@@ -96,19 +113,27 @@ class _NordluxCommands(LightEntity):
         if attributes.get("color_mode") == ColorMode.RGB and attributes.get(ATTR_RGB_COLOR):
             self._attr_color_mode = ColorMode.RGB
             self._attr_rgb_color = tuple(attributes[ATTR_RGB_COLOR])
+        elif attributes.get("color_mode") == ColorMode.COLOR_TEMP and attributes.get(ATTR_COLOR_TEMP_KELVIN):
+            self._attr_color_mode = ColorMode.COLOR_TEMP
+            self._attr_color_temp_kelvin = int(attributes[ATTR_COLOR_TEMP_KELVIN])
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         self._last_command = time.monotonic()
         transition_ms = int(kwargs[ATTR_TRANSITION] * 1000) if ATTR_TRANSITION in kwargs else DEFAULT_TRANSITION_MS
         brightness = kwargs.get(ATTR_BRIGHTNESS)
         rgb = kwargs.get(ATTR_RGB_COLOR)
+        kelvin = kwargs.get(ATTR_COLOR_TEMP_KELVIN) if self._colour else None
         if ATTR_WHITE in kwargs:  # "white" button: back to white light at the given brightness
             brightness = kwargs[ATTR_WHITE]
             mode = ColorMode.WHITE
+        elif kelvin is not None:
+            mode = ColorMode.COLOR_TEMP
         elif rgb is not None or (self._attr_color_mode == ColorMode.RGB and brightness is not None):
             mode = ColorMode.RGB
         else:
             mode = self._attr_color_mode
+        if mode == ColorMode.COLOR_TEMP and kelvin is None:
+            kelvin = self._attr_color_temp_kelvin or MAX_KELVIN
 
         # `level`: the messages that set the colour or brightness. A separate "on" message before them made
         # an off bulb light up in its previous colour for a moment (the "on" has no transition), so "on" is
@@ -123,10 +148,12 @@ class _NordluxCommands(LightEntity):
             level.append(lambda link: OP_CTL_GET)
         else:
             kind = "white"
-            force_white = ATTR_WHITE in kwargs or self._attr_color_mode == ColorMode.RGB and brightness is not None
+            force_white = (ATTR_WHITE in kwargs or ATTR_COLOR_TEMP_KELVIN in kwargs
+                           or self._attr_color_mode == ColorMode.RGB and brightness is not None)
+            shade = _shade_pct(kelvin) if mode == ColorMode.COLOR_TEMP else WHITE_SHADE_PCT
             if brightness is not None or force_white:
                 pct = _pct(brightness if brightness is not None else (self._attr_brightness or 255))
-                level.append(lambda link: link.nx_brightness_access(pct, transition_ms=transition_ms))
+                level.append(lambda link: link.nx_brightness_access(pct, shade, transition_ms=transition_ms))
 
         def on(link):
             return link.nx_on_access()
@@ -144,6 +171,8 @@ class _NordluxCommands(LightEntity):
         previous = self._snapshot()
         if mode == ColorMode.RGB:
             self._attr_rgb_color = rgb
+        if mode == ColorMode.COLOR_TEMP:
+            self._attr_color_temp_kelvin = kelvin
         if self._colour:
             self._attr_color_mode = mode
         if brightness is not None:
