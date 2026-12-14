@@ -190,8 +190,13 @@ class ProxyLink:
         self.net = network
         self._connect = connect
         self._client = None
-        self._queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self._queue: asyncio.Queue = asyncio.Queue()  # decoded PDUs (see _on_notify)
         self._extra_filter = extra_filter or []
+        # Newest Light CTL Status of each bulb: unicast -> (time.monotonic() received, payload after the
+        # opcode). Recorded as the notifications arrive, so replies are never lost between two commands
+        # and nobody has to hold the link while waiting for them (wait_statuses).
+        self.statuses: dict[int, tuple[float, bytes]] = {}
+        self._status_waiters: set[asyncio.Future] = set()
         self._tid = int(time.time()) & 0xFF
         self._beacon_seen = False  # first connection: wait longer for the network beacon (IV index)
         self.last_rx = 0.0  # time.monotonic() of the last notification from the proxy
@@ -262,7 +267,53 @@ class ProxyLink:
 
     def _on_notify(self, _handle, data) -> None:
         self.last_rx = time.monotonic()
-        self._queue.put_nowait(bytes(data))
+        try:
+            r = self._handle(bytes(data))
+        except Exception:  # noqa: BLE001 - a PDU we cannot read
+            return
+        if r is None:
+            return
+        if r[0] == "access" and r[3][: len(OP_CTL_STATUS)] == OP_CTL_STATUS:
+            self.statuses[r[1]] = (self.last_rx, r[3][len(OP_CTL_STATUS):])
+            for fut in self._status_waiters:
+                if not fut.done():
+                    fut.set_result(None)
+        self._queue.put_nowait(r)
+
+    async def write(self, items: list[tuple[int, bytes]]) -> None:
+        """Write access messages back to back and return at once. The replies are recorded in `statuses`
+        as they arrive: wait_statuses() waits for them without keeping the link busy for other commands."""
+        await self.open()
+        for dst, access in items:
+            _LOGGER.debug("TX dst 0x%04X access %s", dst, access.hex())
+            await self._write(self.net.access_pdu(dst, access))
+
+    async def wait_statuses(self, unicasts: set[int], since: float, timeout: float,
+                            accept: Callable[[int, bytes], bool] | None = None,
+                            need_all: bool = True) -> dict[int, bytes]:
+        """Wait until each bulb of `unicasts` has sent a CTL status after `since` (time.monotonic()) that
+        `accept(unicast, payload)` agrees with, or `timeout` s have passed. `need_all=False` returns as soon
+        as one bulb has answered. Returns the newest status of every bulb of `unicasts` heard since `since`.
+        Does not need the link: other commands can be sent meanwhile."""
+        end = time.monotonic() + timeout
+        while True:
+            fut = asyncio.get_running_loop().create_future()
+            self._status_waiters.add(fut)
+            try:
+                got = {u: p for u, (t, p) in self.statuses.items() if u in unicasts and t >= since}
+                if need_all:
+                    done = all(u in got and (accept is None or accept(u, got[u])) for u in unicasts)
+                else:
+                    done = bool(got)
+                left = end - time.monotonic()
+                if done or left <= 0:
+                    return got
+                try:
+                    await asyncio.wait_for(fut, left)
+                except asyncio.TimeoutError:
+                    pass
+            finally:
+                self._status_waiters.discard(fut)
 
     async def send_nowait(self, items: list[tuple[int, bytes]]) -> None:
         """Write access messages back to back without waiting for any reply (light effects). Leftover
@@ -276,16 +327,15 @@ class ProxyLink:
         """Drop replies left over from earlier messages (late answers, the rest of a keep-alive probe) so
         they are not taken as answers to the next one. Beacons are still processed."""
         while not self._queue.empty():
-            self._handle(self._queue.get_nowait())
+            self._queue.get_nowait()
 
     async def _drain(self, timeout: float) -> None:
         end = time.monotonic() + timeout
         while (left := end - time.monotonic()) > 0:
             try:
-                raw = await asyncio.wait_for(self._queue.get(), left)
+                await asyncio.wait_for(self._queue.get(), left)
             except asyncio.TimeoutError:
                 return
-            self._handle(raw)
 
     async def send_many(self, items: list[tuple[int, bytes]], expect: bytes, reply_from: set[int],
                         timeout: float | None = None, on_written: Callable[[], None] | None = None,
@@ -322,12 +372,11 @@ class ProxyLink:
                 if left <= 0:
                     break
             try:
-                raw = await asyncio.wait_for(self._queue.get(), left)
+                r = await asyncio.wait_for(self._queue.get(), left)
             except asyncio.TimeoutError:
                 if heard or not reply_from:
                     break
                 continue  # the loop condition ends the wait at STALE_AFTER_S
-            r = self._handle(raw)
             if r and r[0] == "access":
                 heard = True
                 _LOGGER.debug("RX src 0x%04X dst 0x%04X %s", r[1], r[2], r[3].hex())
@@ -351,10 +400,9 @@ class ProxyLink:
         end = time.monotonic() + timeout
         while (left := end - time.monotonic()) > 0:
             try:
-                raw = await asyncio.wait_for(self._queue.get(), left)
+                r = await asyncio.wait_for(self._queue.get(), left)
             except asyncio.TimeoutError:
                 break
-            r = self._handle(raw)
             if r and r[0] == "access" and r[1] == dst and r[3][: len(expect)] == expect:
                 return r[3][len(expect):]
         return None
@@ -366,10 +414,13 @@ class ProxyLink:
     def nx_off_access(self) -> bytes:
         return nx_ctl_access(0, NX_TEMP_OFF, 0x00, self.next_tid())
 
-    def nx_brightness_access(self, pct: int, cct_pct: int = 100, transition_ms: int = 400) -> bytes:
+    def nx_brightness_access(self, pct: int, cct_pct: int = 100, transition_ms: int = 400,
+                             delay_ms: int = 0) -> bytes:
+        """`delay_ms`: the bulb waits this long before carrying the message out (5 ms steps, at most 1275 ms)."""
         pct = max(0, min(100, int(pct)))
         temp = 800 + max(0, min(100, int(cct_pct)))
-        return nx_ctl_access(pct, temp, transition_byte(transition_ms), self.next_tid())
+        return nx_ctl_access(pct, temp, transition_byte(transition_ms), self.next_tid(),
+                             delay_steps=max(1, min(255, round(delay_ms / 5))))
 
     def nx_rgb_access(self, r: int, g: int, b: int, pct: int = 100) -> bytes:
         pct = max(1, min(100, int(pct)))
@@ -401,10 +452,9 @@ class ProxyLink:
         end = time.monotonic() + duration
         while (left := end - time.monotonic()) > 0:
             try:
-                raw = await asyncio.wait_for(self._queue.get(), left)
+                r = await asyncio.wait_for(self._queue.get(), left)
             except asyncio.TimeoutError:
                 break
-            r = self._handle(raw)
             if not r or r[0] not in ("access", "segmented", "other-key"):
                 continue
             kind, src, dst, data = r

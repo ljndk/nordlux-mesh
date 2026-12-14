@@ -36,6 +36,11 @@ from .nxadd import HOUSE_GROUP, model_info
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_TRANSITION_MS = 400  # valeur utilisée par l'app
+# An off bulb asked to fade: "on" first (it lights up as it was switched off), then the fade, written together.
+# The fade carries this delay, carried out by the bulb itself: right after "on" a fade was ignored.
+ON_THEN_FADE_DELAY_MS = 500
+# Fades at least this long, on an off bulb, are sent as "on" + delayed fade.
+ON_THEN_FADE_MIN_MS = 1000
 
 # White colour temperature of the colour models (catalogue range 2200–6500 K). It travels in the same Light CTL
 # Set as the brightness (temperature field = 800 + shade, shade 1–100 %, 1 = warmest), so the bulb fades both
@@ -150,9 +155,12 @@ class _NordluxCommands(LightEntity):
             force_white = (ATTR_WHITE in kwargs or ATTR_COLOR_TEMP_KELVIN in kwargs
                            or self._attr_color_mode == ColorMode.RGB and brightness is not None)
             shade = _shade_pct(kelvin) if mode == ColorMode.COLOR_TEMP else WHITE_SHADE_PCT
+            fade_from_on = not self._attr_is_on and transition_ms >= ON_THEN_FADE_MIN_MS
+            delay_ms = ON_THEN_FADE_DELAY_MS if fade_from_on else 0
             if brightness is not None or force_white:
                 pct = _pct(brightness if brightness is not None else (self._attr_brightness or 255))
-                level.append(lambda link: link.nx_brightness_access(pct, shade, transition_ms=transition_ms))
+                level.append(lambda link: link.nx_brightness_access(pct, shade, transition_ms=transition_ms,
+                                                                    delay_ms=delay_ms))
 
         def on(link):
             return link.nx_on_access()
@@ -161,6 +169,10 @@ class _NordluxCommands(LightEntity):
             builders, trying_without_on = [on], False
         elif self._attr_is_on:
             builders, trying_without_on = level, False
+        elif kind == "white" and transition_ms >= ON_THEN_FADE_MIN_MS:
+            # Fade up from the level the bulb was switched off at (e.g. dimmed first): "on" brings it back
+            # there with no flash, and the fade, written in the same go, starts ON_THEN_FADE_DELAY_MS later.
+            builders, trying_without_on = [on, *level], False
         elif self._hub.level_switches_on[kind] is False:
             builders, trying_without_on = [on, *level], False
         else:
@@ -178,7 +190,7 @@ class _NordluxCommands(LightEntity):
             self._attr_brightness = brightness
         self._attr_is_on = True
         self.async_write_ha_state()
-        got = await self._run_or_revert(steps, previous, after=not trying_without_on)
+        got = await self._run_or_revert(steps, previous, after=not trying_without_on, wait=trying_without_on)
         if trying_without_on:
             await self._check_switched_on(kind, level, got, previous)
 
@@ -212,9 +224,12 @@ class _NordluxCommands(LightEntity):
         return {"is_on": self._attr_is_on, "brightness": self._attr_brightness,
                 "color_mode": self._attr_color_mode, "rgb": getattr(self, "_attr_rgb_color", None)}
 
-    async def _run_or_revert(self, steps: list, previous: dict[str, Any], after: bool = True) -> dict[int, bytes]:
+    async def _run_or_revert(self, steps: list, previous: dict[str, Any], after: bool = True,
+                             wait: bool = False) -> dict[int, bytes]:
+        """`wait`: wait for the bulbs' replies (only needed to learn from them); otherwise this returns as soon
+        as the commands are written and the hub checks them in the background."""
         try:
-            got = await self._hub.async_command(steps, self._reply_from)
+            got = await self._hub.async_command(steps, self._reply_from, wait=wait)
         except Exception:
             self._attr_is_on = previous["is_on"]
             self._attr_brightness = previous["brightness"]

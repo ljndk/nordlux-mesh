@@ -25,7 +25,7 @@ from .const import (
 from .effects import effect_frames
 from .mesh import (
     NX_COLOUR_OP, NX_TEMP_OFF, NX_TEMP_ON, OP_CTL_GET, OP_CTL_SET, OP_CTL_STATUS, PROXY_SERVICE, STALE_AFTER_S,
-    MeshNetwork, NoReplyError, ProxyLink, nx_ctl_access, transition_byte,
+    REPLY_SPACING_S, MeshNetwork, NoReplyError, ProxyLink, nx_ctl_access, transition_byte,
 )
 from .nxadd import HOUSE_GROUP, NX_COMPANY, parse_nx_mfr
 
@@ -112,13 +112,26 @@ def _without_tid(access: bytes) -> bytes:
 
 
 def status_lightness(payload: bytes) -> int | None:
-    """Lightness (%) from a Light CTL Status payload: the target when the status carries one (a transition
-    is running), otherwise the present lightness. 0 = the bulb is off."""
-    if len(payload) >= 8:
-        return int.from_bytes(payload[4:6], "little")
+    """Lightness (%) from a Light CTL Status payload. 0 = the bulb is off.
+
+    Nordlux bulbs always put the lightness they are heading for, in %, in the first two bytes. During a
+    transition, bytes 4-8 hold other (raw) values, not the target the Mesh specification puts there: read
+    as the target, they made every faded command look missed and sent again (log of 14/12/2026)."""
     if len(payload) >= 2:
         return int.from_bytes(payload[0:2], "little")
     return None
+
+
+def access_delay_s(access: bytes) -> float:
+    """How long the bulb waits before carrying out a Light CTL Set (its delay field, 5 ms steps)."""
+    if access[:2] == OP_CTL_SET and len(access) >= 11:
+        return access[10] * 0.005
+    return 0.0
+
+
+def reply_timeout(count: int) -> float:
+    """How long to wait for `count` bulbs to answer: they answer one after another, about 0.3-0.4 s apart."""
+    return max(1.5, 0.6 + REPLY_SPACING_S * count)
 
 
 def expected_lightness(access: bytes) -> Callable[[int], bool] | None:
@@ -261,13 +274,26 @@ class NordluxMeshHub:
     async def async_read_lightness(self, unicasts: list[int]) -> dict[int, int | None]:
         """Luminosité réelle (%) de chaque ampoule ; None si pas de réponse.
 
-        Every bulb is asked at once and the answers are collected together (about 0.5 s instead of 0.5 s per
-        bulb), so a read holds the link, and delays light commands, as briefly as possible."""
-        async def _read(link: ProxyLink) -> dict[int, int | None]:
-            got = await link.send_many([(u, OP_CTL_GET) for u in unicasts], OP_CTL_STATUS, set(unicasts))
-            return {u: (int.from_bytes(got[u][0:2], "little") if u in got and len(got[u]) >= 4 else None)
-                    for u in unicasts}
-        return await self.run(_read, needed=4 + len(unicasts))
+        Every bulb is asked at once; the answers are then awaited without holding the link, so a read never
+        delays light commands (it used to hold the link for the ~2 s the six answers take)."""
+        wanted = set(unicasts)
+        got: dict[int, bytes] = {}
+        for attempt in (1, 2):
+            async def _ask(link: ProxyLink, reopen: bool = attempt == 2) -> float:
+                if reopen:  # nothing heard at all the first time: the link is probably stale
+                    await link.close(clear_cache=True)
+                asked = time.monotonic()
+                await link.write([(u, OP_CTL_GET) for u in unicasts])
+                return asked
+            asked = await self.run(_ask, needed=4 + len(unicasts))
+            got = await self.link.wait_statuses(wanted, asked, reply_timeout(len(unicasts)))
+            if got:
+                break
+            _LOGGER.debug("No bulb answered the state read (try %d)", attempt)
+        else:
+            raise HomeAssistantError("Aucune ampoule Nordlux n'a répondu")
+        return {u: (int.from_bytes(got[u][0:2], "little") if u in got and len(got[u]) >= 4 else None)
+                for u in unicasts}
 
     async def run(self, action: Callable[[ProxyLink], Awaitable[Any]], needed: int = 8) -> Any:
         """Exécute une commande sur le lien proxy (une seule à la fois, une nouvelle tentative).
@@ -293,21 +319,25 @@ class NordluxMeshHub:
                 self._idle_unsub = async_call_later(self.hass, IDLE_DISCONNECT_S or KEEPALIVE_S, self._on_idle)
 
     async def async_command(self, steps: list[tuple[int, Callable[[ProxyLink], bytes]]],
-                            reply_from: set[int]) -> dict[int, bytes]:
+                            reply_from: set[int], wait: bool = False) -> dict[int, bytes]:
         """Queue light commands; commands queued within BATCH_WINDOW_S (e.g. every light of a Home
-        Assistant group) are written back to back in one run, then the replies are awaited together,
-        so the bulbs react at the same time.
+        Assistant group) are written back to back in one run, so the bulbs react at the same time.
+
+        The link is only held while writing (a few ms). The bulbs' replies are checked in the background
+        and the commands sent again to bulbs that missed them, without holding up later commands: like the
+        Nordlux app, a new command goes out at once instead of waiting ~2 s for six replies.
 
         `steps`: (destination, builder of the access payload). `reply_from`: unicasts expected to answer.
-        Returns the Light CTL Status payload each bulb of `reply_from` answered with (bulbs that did not
-        answer are missing)."""
+        `wait=False` returns as soon as the commands are written (empty result). `wait=True` waits for the
+        check and returns the Light CTL Status payload each bulb of `reply_from` answered with (bulbs that
+        did not answer are missing)."""
         if self.effect_running:
             await self.async_stop_effect()
         fut: asyncio.Future = self.hass.loop.create_future()
         self._command_id += 1
         for dst, _ in steps:
             self._latest[dst] = self._command_id
-        self._pending.append((steps, reply_from, fut, self._command_id))
+        self._pending.append((steps, reply_from, fut, self._command_id, wait))
         if self._flush_task is None:
             self._flush_task = self.hass.async_create_background_task(self._flush(), f"{DOMAIN} flush")
         got = await fut
@@ -318,69 +348,135 @@ class NordluxMeshHub:
         await asyncio.sleep(BATCH_WINDOW_S)
         batch, self._pending, self._flush_task = self._pending, [], None
         all_replies: set[int] = set().union(*(b[1] for b in batch))
-
-        async def _send(link: ProxyLink):
+        # Command id of each step, to know later whether a newer command has replaced it.
+        cid_of: dict[int, int] = {}
+        for st, _, _, cid, _ in batch:
+            for dst, _ in st:
+                cid_of[dst] = max(cid_of.get(dst, 0), cid)
+        result: dict[int, bytes] = {}
+        try:
             # Decided once the link is ours (commands queued meanwhile count): only the newest command
             # for each bulb is sent, older ones are already out of date.
-            steps = [(dst, build) for st, _, _, cid in batch for dst, build in st if self._latest.get(dst) == cid]
+            steps = [(dst, build) for st, _, _, cid, _ in batch for dst, build in st if self._latest.get(dst) == cid]
             skipped = sum(len(b[0]) for b in batch) - len(steps)
-            reply_from = {dst for dst, _ in steps} & all_replies
             _LOGGER.debug("Sending %d command(s) to %s in one batch%s", len(steps),
                           ", ".join(f"0x{d:04X}" for d, _ in steps),
                           f" ({skipped} replaced by newer commands, not sent)" if skipped else "")
-            if not steps:
-                return {}
+            if steps:
+                items, written_at, grouped = await self._write_steps(steps, queued)
+                # Commands nobody waits for are done once written: the check below runs on its own.
+                for _, _, f, _, wait in batch:
+                    if not wait and not f.done():
+                        f.set_result({})
+                reply_from = {dst for dst, _ in steps} & all_replies
+                result = await self._check(steps, items, grouped, reply_from, written_at, cid_of)
+        except Exception as err:  # noqa: BLE001
+            waiting = [f for _, _, f, _, _ in batch if not f.done()]
+            for f in waiting:
+                f.set_exception(err)
+            if not waiting:  # the commands were written; only the check after them failed
+                _LOGGER.debug("Checking light commands failed: %s", err)
+            return
+        for _, _, f, _, _ in batch:
+            if not f.done():
+                f.set_result(dict(result))
+
+    async def _write_steps(self, steps: list, queued: float | None = None,
+                           group: bool = True) -> tuple[list[tuple[int, bytes]], float, bool]:
+        """Write `steps` (house group when every bulb gets the same thing) holding the link only for the
+        writing itself. Returns the access messages per bulb, the time they were written and whether they
+        went to the house group."""
+        async def _write(link: ProxyLink):
             was_connected = link.connected
             started = time.monotonic()
             items = [(dst, build(link)) for dst, build in steps]
-            grouped = coalesce_to_group(items, self.house_unicasts) if USE_HOUSE_GROUP else None
+            grouped = coalesce_to_group(items, self.house_unicasts) if group and USE_HOUSE_GROUP else None
             if grouped:
                 _LOGGER.debug("Same command for every bulb: sent once to the house group 0x%04X", HOUSE_GROUP)
-            got = await link.send_many(grouped or items, OP_CTL_STATUS, reply_from,
-                                       on_written=lambda: _LOGGER.debug(
-                                           "Batch written %.0f ms after the command (%s, lock wait %.0f ms)",
-                                           (time.monotonic() - queued) * 1000,
-                                           "link already open" if was_connected else "had to connect",
-                                           (started - queued - BATCH_WINDOW_S) * 1000))
-            # Some bulbs did not answer, or (group message) answered that they did not carry it out. Send
-            # their commands once more to their own address, together with a status request to a bulb that
-            # did answer. If nothing at all is heard, the link died in the middle of the batch:
-            # NoReplyError makes run() reconnect and send everything again. Bulbs already known as
-            # unresponsive (e.g. switched off at the wall) are skipped.
-            unresponsive = (self.coordinator.data or {}).get("unresponsive") or set() if self.coordinator else set()
-            retry = reply_from - got.keys() - unresponsive
-            if grouped:
-                for dst, access in items:
-                    check = expected_lightness(access)
-                    value = status_lightness(got[dst]) if dst in got else None
-                    if check and value is not None and not check(value):
-                        retry.add(dst)
-            if retry:
-                again = [(dst, build(link)) for dst, build in steps if dst in retry]
-                ask = set(retry)
-                if got:
-                    alive = next(iter(got))
-                    again.append((alive, OP_CTL_GET))
-                    ask.add(alive)
-                _LOGGER.debug("No (matching) status from %s: sending their commands again",
-                              ", ".join(f"0x{u:04X}" for u in sorted(retry)))
-                more = await link.send_many(again, OP_CTL_STATUS, ask)
-                got.update({u: v for u, v in more.items() if u in retry})
-                if retry - more.keys():
-                    _LOGGER.debug("Still no status from %s",
-                                  ", ".join(f"0x{u:04X}" for u in sorted(retry - got.keys())))
-            return got
+                # The bulbs do not answer group messages: their status is asked for in _check.
+                grouped = [(d, a) for d, a in grouped if a != OP_CTL_GET]
+            written_at = time.monotonic()
+            await link.write(grouped or items)
+            if queued is not None:
+                _LOGGER.debug("Batch written %.0f ms after the command (%s, lock wait %.0f ms)",
+                              (time.monotonic() - queued) * 1000,
+                              "link already open" if was_connected else "had to connect",
+                              (started - queued - BATCH_WINDOW_S) * 1000)
+            return items, written_at, bool(grouped)
+        return await self.run(_write, needed=6 + 2 * len(steps))
 
-        try:
-            got = await self.run(_send, needed=6 + 2 * sum(len(b[0]) for b in batch))
-        except Exception as err:  # noqa: BLE001
-            for _, _, f, _ in batch:
-                if not f.done():
-                    f.set_exception(err)
-            return
-        for _, _, f, _ in batch:
-            if not f.done():
-                f.set_result(dict(got or {}))
+    async def _ask_status(self, unicasts: set[int]) -> float:
+        async def _ask(link: ProxyLink) -> float:
+            asked = time.monotonic()
+            await link.write([(u, OP_CTL_GET) for u in sorted(unicasts)])
+            return asked
+        return await self.run(_ask, needed=2 + len(unicasts))
+
+    async def _check(self, steps: list, items: list[tuple[int, bytes]], grouped: bool, reply_from: set[int],
+                     written_at: float, cid_of: dict[int, int]) -> dict[int, bytes]:
+        """Make sure the bulbs carried out the commands just written, without holding the link while their
+        replies come in. A bulb whose status does not match is asked again, and only if it still does not
+        match (and no newer command has replaced this one) is the command sent to it once more. If nothing
+        at all is heard, the link is stale: it is reopened and everything sent again."""
+        if not reply_from:
+            return {}
+        assert self.link is not None
+        final: dict[int, bytes] = {}  # what each bulb should end up doing: its last message
+        delay = 0.0
+        for dst, access in items:
+            if access != OP_CTL_GET:
+                final[dst] = access
+                delay = max(delay, access_delay_s(access))
+
+        def accept(u: int, payload: bytes) -> bool:
+            check = expected_lightness(final[u]) if u in final else None
+            value = status_lightness(payload)
+            return check is None or (value is not None and check(value))
+
+        def current(u: int) -> bool:
+            return self._latest.get(u) == cid_of.get(u)
+
+        since = written_at
+        if grouped:
+            # Give delayed messages time to be carried out before asking.
+            if delay:
+                await asyncio.sleep(delay + 0.1)
+            since = await self._ask_status(reply_from)
+        got = await self.link.wait_statuses(reply_from, since, reply_timeout(len(reply_from)) + delay, accept)
+        if not got:
+            _LOGGER.debug("Nothing heard from any bulb after a command: reopening the link and sending again")
+            await self.run(self._close_link)
+            todo = {u for u in reply_from if current(u)}
+            again = [(d, b) for d, b in steps if d in todo]
+            if not again:
+                return {}
+            _, written_at, grouped = await self._write_steps(again)
+            since = await self._ask_status(todo) if grouped else written_at
+            return await self.link.wait_statuses(todo, since, reply_timeout(len(todo)) + delay, accept)
+        unresponsive = (self.coordinator.data or {}).get("unresponsive") or set() if self.coordinator else set()
+        todo = {u for u in reply_from - unresponsive if current(u) and not (u in got and accept(u, got[u]))}
+        if not todo:
+            return got
+        # A reply may simply be late, or the bulb may still be waiting out a delayed message: ask first.
+        asked = await self._ask_status(todo)
+        more = await self.link.wait_statuses(todo, asked, reply_timeout(len(todo)), accept)
+        got.update(more)
+        todo = {u for u in todo if current(u) and not (u in more and accept(u, more[u]))}
+        if not todo:
+            return got
+        _LOGGER.debug("No (matching) status from %s: sending their commands again",
+                      ", ".join(f"0x{u:04X}" for u in sorted(todo)))
+        again = [(d, b) for d, b in steps if d in todo]
+        _, written_at, _ = await self._write_steps(again, group=False)
+        more = await self.link.wait_statuses(todo, written_at, reply_timeout(len(todo)) + delay, accept)
+        got.update(more)
+        if todo - more.keys():
+            _LOGGER.debug("Still no status from %s", ", ".join(f"0x{u:04X}" for u in sorted(todo - more.keys())))
+        return got
+
+    @staticmethod
+    async def _close_link(link: ProxyLink) -> None:
+        await link.close(clear_cache=True)
 
     # ------------------------------------------------------------------ light effects
     @property
@@ -502,19 +598,35 @@ class NordluxMeshHub:
     async def _keepalive(self) -> None:
         """Keep the proxy link open (like the Nordlux app) so commands go out without reconnecting:
         reconnects in the background if the bulb dropped the connection, then checks again later."""
+        # An open link is not enough: check that the bulbs answer. One answer proves the link works. Two
+        # bulbs (in turn) are asked, and the answer is awaited without holding the link, so the probe never
+        # delays a light command.
+        probe: set[int] = set()
+        asked = 0.0
         async with self._lock:
             if self._closed:
                 return
             if self.link and self.link.connected and self.house_unicasts:
-                # An open link is not enough: check that the bulbs answer. One answer proves the link works.
+                ordered = sorted(self.house_unicasts)
+                self._probe_index = (self._probe_index + 1) % len(ordered)
+                probe = {ordered[self._probe_index], ordered[(self._probe_index + 1) % len(ordered)]}
                 try:
-                    probe = [(u, OP_CTL_GET) for u in sorted(self.house_unicasts)]
                     await self._reserve_seq(2 + len(probe))
-                    await self.link.send_many(probe, OP_CTL_STATUS, set(self.house_unicasts),
-                                              timeout=STALE_AFTER_S, need_all=False)
+                    asked = time.monotonic()
+                    await self.link.write([(u, OP_CTL_GET) for u in sorted(probe)])
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.debug("Keep-alive probe failed, reopening the proxy link: %s", err)
                     await self.link.close(clear_cache=True)
+                    probe = set()
+        if probe and self.link and self.link.last_rx < asked:
+            got = await self.link.wait_statuses(probe, asked, STALE_AFTER_S, need_all=False)
+            if not got and self.link.last_rx < asked:
+                _LOGGER.debug("Keep-alive probe: no answer, reopening the proxy link")
+                async with self._lock:
+                    await self.link.close(clear_cache=True)
+        async with self._lock:
+            if self._closed:
+                return
             if self.link and not self.link.connected:
                 try:
                     await self._reserve_seq(4)
