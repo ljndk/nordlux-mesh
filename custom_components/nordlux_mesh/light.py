@@ -38,18 +38,17 @@ _LOGGER = logging.getLogger(__name__)
 DEFAULT_TRANSITION_MS = 400  # valeur utilisée par l'app
 
 # White colour temperature of the colour models (catalogue range 2200–6500 K). It travels in the same Light CTL
-# Set as the brightness (temperature field = 800 + shade in %), so the bulb fades both together. The white
-# mode keeps the shade the integration always sent (100 %).
+# Set as the brightness (temperature field = 800 + shade, shade 1–100 %, 1 = warmest), so the bulb fades both
+# together. Shade 0 (temperature 800) is ignored by the bulbs. As found upstream by listening to the app
+# (ludovicalchi/ha-nordlux-mesh, 14/12/2026). The white mode keeps the shade the integration always sent (100 %).
 MIN_KELVIN, MAX_KELVIN = 2200, 6500
-WARM_SHADE_PCT = 0  # shade sent for MIN_KELVIN; the other end of the range gets 100 - WARM_SHADE_PCT
 WHITE_SHADE_PCT = 100
 
 
 def _shade_pct(kelvin: int) -> int:
-    """Shade (0–100 %) of the Light CTL temperature field for a colour temperature in kelvin."""
+    """Shade (1–100 %, 1 = warmest) of the Light CTL temperature field for a colour temperature in kelvin."""
     k = max(MIN_KELVIN, min(MAX_KELVIN, int(kelvin)))
-    warm_to_cool = (k - MIN_KELVIN) / (MAX_KELVIN - MIN_KELVIN)
-    return round(abs(WARM_SHADE_PCT - 100 * warm_to_cool))
+    return max(1, min(100, round(1 + (k - MIN_KELVIN) * 99 / (MAX_KELVIN - MIN_KELVIN))))
 
 
 def is_colour_model(entry: NordluxConfigEntry, unicast: int) -> bool:
