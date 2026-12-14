@@ -465,7 +465,7 @@ class NordluxMeshHub:
         if not todo:
             return got
         _LOGGER.debug("No (matching) status from %s: sending their commands again",
-                      ", ".join(f"0x{u:04X}" for u in sorted(todo)))
+                      ", ".join(f"0x{u:04X} ({got[u].hex() if u in got else 'none'})" for u in sorted(todo)))
         again = [(d, b) for d, b in steps if d in todo]
         _, written_at, _ = await self._write_steps(again, group=False)
         more = await self.link.wait_statuses(todo, written_at, reply_timeout(len(todo)) + delay, accept)

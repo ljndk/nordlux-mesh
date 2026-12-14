@@ -273,6 +273,8 @@ class ProxyLink:
             return
         if r is None:
             return
+        if r[0] == "access":
+            _LOGGER.debug("RX src 0x%04X dst 0x%04X %s", r[1], r[2], r[3].hex())
         if r[0] == "access" and r[3][: len(OP_CTL_STATUS)] == OP_CTL_STATUS:
             self.statuses[r[1]] = (self.last_rx, r[3][len(OP_CTL_STATUS):])
             for fut in self._status_waiters:
@@ -379,7 +381,6 @@ class ProxyLink:
                 continue  # the loop condition ends the wait at STALE_AFTER_S
             if r and r[0] == "access":
                 heard = True
-                _LOGGER.debug("RX src 0x%04X dst 0x%04X %s", r[1], r[2], r[3].hex())
                 if r[1] in reply_from and r[3][: len(expect)] == expect:
                     got[r[1]] = r[3][len(expect):]
         missing = reply_from - got.keys()
