@@ -180,6 +180,15 @@ def _async_register_services(hass: HomeAssistant) -> None:
         _LOGGER.warning("Nordlux group test: %s", result)
         return result
 
+    async def _send_raw(call: ServiceCall) -> ServiceResponse:
+        unicast = int(str(call.data["address"]), 0)
+        access = bytes.fromhex(str(call.data["access"]).replace(" ", ""))
+        hub = _hub_for(hass)
+        await hub.run(lambda link: link.send(unicast, access), needed=2)
+        return {"address": f"0x{unicast:04X}", "access": access.hex()}
+
+    hass.services.async_register(DOMAIN, "send_raw", _send_raw, schema=vol.Schema(
+        {vol.Required("address"): str, vol.Required("access"): str}), supports_response=SupportsResponse.ONLY)
     hass.services.async_register(DOMAIN, "test_group", _test_group, schema=vol.Schema({}),
                                  supports_response=SupportsResponse.ONLY)
     hass.services.async_register(DOMAIN, "sniff", _sniff, schema=vol.Schema(

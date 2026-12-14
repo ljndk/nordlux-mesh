@@ -14,4 +14,16 @@ probe_hsl:
       example: "0x0002"
       selector:
         text:
+send_raw:
+  fields:
+    address:
+      required: true
+      example: "0x2009"
+      selector:
+        text:
+    access:
+      required: true
+      example: "d21111ffaa5a000002013c"
+      selector:
+        text:
 test_group:
