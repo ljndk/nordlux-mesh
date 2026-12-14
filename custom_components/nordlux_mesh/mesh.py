@@ -186,11 +186,6 @@ GROUP_MIN = 0xC000
 # Copies of each group message, and the time between them (see ProxyLink.write).
 GROUP_REPEATS = 3
 GROUP_REPEAT_GAP_S = 0.03
-# The proxy bulb carries out a group message the moment it gets it over Bluetooth; the other bulbs only once
-# it has broadcast it, about 0.2 s later (14/12/2026: lamp 5 always first). So the proxy bulb first gets a
-# copy of each group CTL Set with this much more delay, with TTL 0 so it is not passed on; the copy sent to
-# all right after has the same TID, so the proxy bulb ignores it and changes together with the others.
-PROXY_SYNC_DELAY_MS = 200
 
 
 class ProxyLink:
@@ -299,9 +294,6 @@ class ProxyLink:
         await self.open()
         for dst, access in items:
             _LOGGER.debug("TX dst 0x%04X access %s", dst, access.hex())
-            if dst >= GROUP_MIN and PROXY_SYNC_DELAY_MS and access[:2] == OP_CTL_SET and len(access) == 11:
-                steps = min(255, access[10] + round(PROXY_SYNC_DELAY_MS / 5))
-                await self._write(self.net.access_pdu(dst, access[:10] + bytes([steps]), ttl=0))
             await self._write(self.net.access_pdu(dst, access))
             if dst >= GROUP_MIN:
                 # A group message reaches the bulbs only through the proxy bulb's broadcast and the relays.
