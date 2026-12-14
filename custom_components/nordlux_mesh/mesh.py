@@ -182,6 +182,12 @@ def nx_ctl_access(lightness_pct: int, temperature: int, transition: int, tid: in
 
 
 # ------------------------------------------------------------------ lien proxy
+GROUP_MIN = 0xC000
+# Copies of each group message, and the time between them (see ProxyLink.write).
+GROUP_REPEATS = 3
+GROUP_REPEAT_GAP_S = 0.03
+
+
 class ProxyLink:
     """Connexion GATT à un proxy mesh. `connect` est fourni par l'appelant (bleak ou HA)."""
 
@@ -289,6 +295,14 @@ class ProxyLink:
         for dst, access in items:
             _LOGGER.debug("TX dst 0x%04X access %s", dst, access.hex())
             await self._write(self.net.access_pdu(dst, access))
+            if dst >= GROUP_MIN:
+                # A group message reaches the bulbs only through the proxy bulb's broadcast and the relays.
+                # A bulb that misses it waits for a relay and lags 0.3-0.4 s behind the others. The same
+                # message (same TID, so a bulb acts on it once) is sent again under a new sequence number,
+                # which the proxy broadcasts again: every bulb gets more chances to hear it at once.
+                for _ in range(GROUP_REPEATS - 1):
+                    await asyncio.sleep(GROUP_REPEAT_GAP_S)
+                    await self._write(self.net.access_pdu(dst, access))
 
     async def wait_statuses(self, unicasts: set[int], since: float, timeout: float,
                             accept: Callable[[int, bytes], bool] | None = None,
