@@ -131,9 +131,14 @@ def access_delay_s(access: bytes) -> float:
 
 # Status questions are spread out: six asked back to back (and their six answers, relayed through the
 # mesh) kept it busy for seconds, and a light command sent meanwhile was lost by most bulbs (14/12/2026).
-ASK_SPACING_S = 0.12
-# After a group command, the mesh is left alone this long before the bulbs are asked whether they got it.
-GROUP_CHECK_SETTLE_S = 0.8
+# The proxy bulb broadcasts only about six messages a second, and every question costs two (the question
+# and the answer), so questions closer than this pile up in its queue.
+ASK_SPACING_S = 0.3
+# Status questions wait until no light command has been written for this long. The proxy bulb carries
+# out a command at once but queues its broadcast to the other bulbs behind whatever it is already
+# relaying: a command sent while the answers to the previous command's check were still coming in
+# reached the other bulbs about 2 s late, or not at all (log of 18/12/2026, 5 of 6 bulbs missed it).
+QUIET_BEFORE_ASKING_S = 2.0
 
 
 def reply_timeout(count: int) -> float:
@@ -196,6 +201,7 @@ class NordluxMeshHub:
         # Newest command id per bulb: a queued command that a newer one replaces before it is sent is
         # dropped, so clicking quickly through light modes never builds up a backlog (see _flush).
         self._command_id = 0
+        self.last_write = 0.0  # time.monotonic() of the last light command written (see _wait_quiet)
         self._latest: dict[int, int] = {}
         # Does a brightness / colour message alone switch an off bulb on? None = not seen yet. Learned from
         # the bulbs' replies (light.py): when it does, no separate "on" message is sent first, so the bulb
@@ -399,6 +405,7 @@ class NordluxMeshHub:
                 # The bulbs do not answer group messages: their status is asked for in _check.
                 grouped = [(d, a) for d, a in grouped if a != OP_CTL_GET]
             written_at = time.monotonic()
+            self.last_write = written_at
             await link.write(grouped or items)
             if queued is not None:
                 _LOGGER.debug("Batch written %.0f ms after the command (%s, lock wait %.0f ms)",
@@ -408,17 +415,33 @@ class NordluxMeshHub:
             return items, written_at, bool(grouped)
         return await self.run(_write, needed=6 + 2 * len(steps))
 
-    async def _ask_status(self, unicasts: set[int]) -> float:
-        """Ask each bulb for its state, ASK_SPACING_S apart; the link is held only for each single write,
-        so commands go out in between. Returns when the first question was written."""
-        asked = time.monotonic()
-        for i, u in enumerate(sorted(unicasts)):
-            if i:
+    async def _wait_quiet(self) -> None:
+        """Wait until no light command has been written for QUIET_BEFORE_ASKING_S, so status questions and
+        their answers never stand in the proxy bulb's queue in front of a command."""
+        for _ in range(100):  # bounded: a command every second for 100 s still lets a question through
+            left = self.last_write + QUIET_BEFORE_ASKING_S - time.monotonic()
+            if left <= 0:
+                return
+            await asyncio.sleep(left)
+
+    async def _ask_status(self, unicasts: set[int], still: Callable[[int], bool] | None = None) -> float:
+        """Ask each bulb for its state, ASK_SPACING_S apart and only while no light command is being sent;
+        the link is held only for each single write. `still(u)` False skips a bulb that no longer needs
+        asking (a newer command replaced the one being checked). Returns when the first question went out."""
+        asked: float | None = None
+        for u in sorted(unicasts):
+            await self._wait_quiet()
+            if still is not None and not still(u):
+                continue
+            if asked is not None:
                 await asyncio.sleep(ASK_SPACING_S)
+                await self._wait_quiet()
             async def _ask(link: ProxyLink, u: int = u) -> None:
                 await link.write([(u, OP_CTL_GET)])
             await self.run(_ask, needed=3)
-        return asked
+            if asked is None:
+                asked = time.monotonic()
+        return asked if asked is not None else time.monotonic()
 
     async def _check(self, steps: list, items: list[tuple[int, bytes]], grouped: bool, reply_from: set[int],
                      written_at: float, cid_of: dict[int, int]) -> dict[int, bytes]:
@@ -446,10 +469,13 @@ class NordluxMeshHub:
 
         since = written_at
         if grouped:
-            # Leave the mesh alone while the group message (and its copies) spreads, and give delayed
-            # messages time to be carried out, before asking.
-            await asyncio.sleep(delay + GROUP_CHECK_SETTLE_S)
-            since = await self._ask_status(reply_from)
+            # The bulbs do not answer group messages: ask them, once the mesh is quiet (see _wait_quiet)
+            # and delayed messages have been carried out. Bulbs a newer command has reached are left out.
+            await asyncio.sleep(delay)
+            since = await self._ask_status(reply_from, current)
+            reply_from = {u for u in reply_from if current(u)}
+            if not reply_from:
+                return {}
         got = await self.link.wait_statuses(reply_from, since, reply_timeout(len(reply_from)) + delay
                                             + ASK_SPACING_S * len(reply_from), accept)
         if not got:
@@ -467,7 +493,7 @@ class NordluxMeshHub:
         if not todo:
             return got
         # A reply may simply be late, or the bulb may still be waiting out a delayed message: ask first.
-        asked = await self._ask_status(todo)
+        asked = await self._ask_status(todo, current)
         more = await self.link.wait_statuses(todo, asked, reply_timeout(len(todo)), accept)
         got.update(more)
         todo = {u for u in todo if current(u) and not (u in more and accept(u, more[u]))}

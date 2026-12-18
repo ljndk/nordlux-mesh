@@ -183,8 +183,10 @@ def nx_ctl_access(lightness_pct: int, temperature: int, transition: int, tid: in
 
 # ------------------------------------------------------------------ lien proxy
 GROUP_MIN = 0xC000
-# Copies of each group message, and the time between them (see ProxyLink.write).
-GROUP_REPEATS = 3
+# Copies of each group message, and the time between them (see ProxyLink.write). One: the proxy bulb
+# broadcasts every message several times by itself, and each extra copy kept its radio busy for about
+# 0.2 s, delaying everything sent after it (18/12/2026).
+GROUP_REPEATS = 1
 GROUP_REPEAT_GAP_S = 0.03
 
 
