@@ -294,8 +294,12 @@ class NordluxMeshHub:
         for attempt in (1, 2):
             if attempt == 2:  # nothing heard at all the first time: the link is probably stale
                 await self.run(self._close_link)
-            asked = await self._ask_status(wanted)
-            got = await self.link.wait_statuses(wanted, asked, reply_timeout(len(unicasts)) + ASK_SPACING_S * len(unicasts))
+            # Answers heard since the last command (its check) are current: only shortly after it, so a
+            # periodic read still notices changes made elsewhere (wall switch, Nordlux app).
+            fresh = self.last_write if time.monotonic() - self.last_write < 30 else None
+            asked = await self._ask_status(wanted, fresh_after=fresh if attempt == 1 else None)
+            since = min(asked, fresh) if fresh and attempt == 1 else asked
+            got = await self.link.wait_statuses(wanted, since, reply_timeout(len(unicasts)) + ASK_SPACING_S * len(unicasts))
             if got:
                 break
             _LOGGER.debug("No bulb answered the state read (try %d)", attempt)
@@ -424,14 +428,24 @@ class NordluxMeshHub:
                 return
             await asyncio.sleep(left)
 
-    async def _ask_status(self, unicasts: set[int], still: Callable[[int], bool] | None = None) -> float:
+    def _answered_since(self, u: int, t: float) -> bool:
+        got = self.link.statuses.get(u) if self.link is not None else None
+        return got is not None and got[0] >= t
+
+    async def _ask_status(self, unicasts: set[int], still: Callable[[int], bool] | None = None,
+                          fresh_after: float | None = None) -> float:
         """Ask each bulb for its state, ASK_SPACING_S apart and only while no light command is being sent;
         the link is held only for each single write. `still(u)` False skips a bulb that no longer needs
-        asking (a newer command replaced the one being checked). Returns when the first question went out."""
+        asking (a newer command replaced the one being checked); a bulb that has already answered after
+        `fresh_after` is not asked again (the check of a command and the read-back after it asked every
+        bulb twice). Returns when the first question went out; callers count answers from
+        min(that, fresh_after)."""
         asked: float | None = None
         for u in sorted(unicasts):
             await self._wait_quiet()
             if still is not None and not still(u):
+                continue
+            if fresh_after is not None and self._answered_since(u, fresh_after):
                 continue
             if asked is not None:
                 await asyncio.sleep(ASK_SPACING_S)
@@ -472,7 +486,7 @@ class NordluxMeshHub:
             # The bulbs do not answer group messages: ask them, once the mesh is quiet (see _wait_quiet)
             # and delayed messages have been carried out. Bulbs a newer command has reached are left out.
             await asyncio.sleep(delay)
-            since = await self._ask_status(reply_from, current)
+            since = min(written_at + delay, await self._ask_status(reply_from, current, written_at + delay))
             reply_from = {u for u in reply_from if current(u)}
             if not reply_from:
                 return {}
